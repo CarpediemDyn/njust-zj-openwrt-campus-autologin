@@ -1,0 +1,11 @@
+# Secrets & keys (keep only the package verification public key)
+*.pem
+!dist/keys/*.pem.pub
+*.key
+credentials.json
+
+# Temporary & OS files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db

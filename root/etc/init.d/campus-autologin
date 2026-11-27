@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+START=97
+STOP=10
+USE_PROCD=1
+start_worker() {
+	procd_open_instance "$1"
+	procd_set_param command /usr/libexec/campus-autologin/monitor "$1"
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+start_service() {
+	start_worker wireless
+	start_worker wired
+}
+reload_service() {
+	/usr/libexec/campus-autologin/control check
+}
+service_triggers() {
+	procd_add_reload_trigger campus_autologin
+}
+

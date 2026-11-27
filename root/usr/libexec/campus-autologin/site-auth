@@ -1,0 +1,246 @@
+#!/bin/sh
+# Guarded Dr.COM client supporting campus-scoped HTTP (80/801) and strict HTTPS.
+# No learned origins, implicit proxies, redirects or cookie reuse.
+set -f
+umask 077
+. /lib/functions.sh
+config_load campus_autologin
+match_item() { [ "$1" != "$needle" ] || found=1; }
+listed() {
+	local found=0 needle="$2"
+	set +u
+	config_list_foreach main "$1" match_item
+	set -u
+	[ "$found" = 1 ] && [ -n "$needle" ]
+}
+is_root_file() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] &&
+	ls -ln "$1" 2>/dev/null | awk 'NR==1 && $3 == "0" {ok=1} END{exit !ok}'
+}
+is_root_0600() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] &&
+	ls -ln "$1" 2>/dev/null | awk 'NR==1 && $1 ~ /^-rw-------\.?$/ && $3 == "0" {ok=1} END{exit !ok}'
+}
+set -u
+mode=$1; iface=$2; dev=$3; addr=$4; ssid=$5
+dir=/etc/campus-autologin
+profile=$dir/trust
+run=/tmp/campus-autologin
+case "$6" in
+	wireless) requirement=ssid;;
+	wired) requirement=device; profile=$profile-wired; run=$run/wired;;
+	*) exit 2;;
+esac
+case "$mode" in validate|login) ;; *) exit 2;; esac
+
+auth_mode=$(uci -q get campus_autologin.main.auth_mode) || auth_mode=http_campus
+[ -n "$auth_mode" ] || auth_mode=http_campus
+case "$auth_mode" in http_campus|https) ;; *) exit 1;; esac
+listed server 172.25.255.6 || exit 1
+
+operator=$(uci -q get campus_autologin.main.operator) || operator=cmcc
+[ -n "$operator" ] || operator=cmcc
+case "$operator" in
+	cmcc) suffix='@cmcc';;
+	telecom) suffix='@telecom';;
+	unicom) suffix='@unicom';;
+	campus) suffix='';;
+	*) [ "$mode" = login ] && { echo operator; exit 0; }; exit 1;;
+esac
+
+credentials=$dir/credentials.json
+is_root_0600 "$credentials" || exit 1
+net=$(ubus call "network.interface.$iface" status) || exit 1
+[ "$(jsonfilter -s "$net" -e '@.l3_device')" = "$dev" ] &&
+[ "$(jsonfilter -s "$net" -e '@["ipv4-address"][0].address')" = "$addr" ] || exit 1
+
+if [ "$auth_mode" = https ]; then
+	[ -d "$profile" ] || exit 1
+	for file in hostname spki "$requirement" bootstrap_sha256; do
+		is_root_file "$profile/$file" || exit 1
+	done
+	host=$(cat "$profile/hostname"); pin=$(cat "$profile/spki")
+	printf '%s\n' "$host" | grep -Eq '^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,63}$' || exit 1
+	printf '%s\n' "$pin" | grep -Eq '^sha256//[A-Za-z0-9+/]{43}=$' || exit 1
+fi
+
+if [ "$requirement" = ssid ]; then
+	[ -n "$ssid" ] && listed ssid "$ssid" || exit 1
+	[ "$auth_mode" != https ] || [ "$ssid" = "$(cat "$profile/ssid")" ] || exit 1
+	[ "$(iw dev "$dev" link | sed -n 's/^[[:space:]]*SSID: //p' | head -1)" = "$ssid" ] || exit 1
+else
+	if [ "$auth_mode" = https ]; then
+		expected_dev=$(cat "$profile/device")
+		is_root_file "$profile/basip" || exit 1
+	else
+		expected_dev=$(uci -q get campus_autologin.main.wired_device) || expected_dev=eth0
+		[ -n "$expected_dev" ] || expected_dev=eth0
+	fi
+	[ -n "$expected_dev" ] && [ "$dev" = "$expected_dev" ] &&
+	[ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" = 1 ] || exit 1
+fi
+
+[ -s "$run/portal-url" ] || exit 1
+url=$(cat "$run/portal-url")
+case "$url" in
+	'http://172.25.255.6/a79.htm'|'http://172.25.255.6/a79.htm?'*) ;;
+	*) exit 1;;
+esac
+
+dev_mac=$(tr -d ':\n' <"/sys/class/net/$dev/address" | tr A-F a-f)
+case "$dev_mac" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) exit 1;; esac
+mac=$dev_mac
+u_acip=; u_acname=
+
+case "$url" in
+	*'?'*)
+		params=${url#*\?}
+		param() { printf '%s' "$params" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1; }
+		u_ip=$(param wlanuserip)
+		[ -z "$u_ip" ] || [ "$u_ip" = "$addr" ] || exit 1
+		u_mac=$(param usermac | tr -d ':-' | tr A-F a-f)
+		[ -z "$u_mac" ] || [ "$u_mac" = 000000000000 ] || [ "$u_mac" = "$dev_mac" ] || exit 1
+		u_acip=$(param wlanacip)
+		u_acname=$(param wlanacname)
+		case "$u_acip" in *[!0-9.]*) exit 1;; esac
+		case "$u_acname" in *[!a-zA-Z0-9_.-]*) exit 1;; esac
+		u_basip=$(param basip)
+		if [ "$auth_mode" = https ]; then
+			[ -z "$u_acname$u_acip" ] || exit 1
+			[ -n "$u_ip" ] && [ -n "$u_mac" ] || exit 1
+			if [ "$requirement" = device ]; then
+				[ "$u_basip" = "$(cat "$profile/basip")" ] || exit 1
+			else
+				[ "$u_basip" = 172.25.255.12 ] || exit 1
+			fi
+		else
+			cfg_basip=$(uci -q get campus_autologin.main.basip 2>/dev/null) || cfg_basip=
+			if [ -n "$cfg_basip" ] && [ -n "$u_basip" ]; then
+				[ "$u_basip" = "$cfg_basip" ] || exit 1
+			fi
+		fi;;
+	*)
+		[ "$auth_mode" = http_campus ] || exit 1;;
+esac
+
+tmp=$(mktemp -d "$run/auth.XXXXXX") || exit 1
+trap 'rm -f "$tmp"/asset "$tmp"/plain "$tmp"/json "$tmp"/account "$tmp"/password; rmdir "$tmp"' EXIT
+
+decompress_asset() {
+	# Dr.COM sometimes serves gzip bytes without a Content-Encoding header.
+	if gzip -t "$tmp/asset" 2>/dev/null; then gzip -dc "$tmp/asset" >"$tmp/plain"
+	else cp "$tmp/asset" "$tmp/plain"; fi
+}
+
+portal_http() {
+	local port=$1 path=$2
+	shift 2
+	curl -q --noproxy '*' --interface "if!$dev" --ipv4 --proto '=http' \
+		--max-time 6 --connect-timeout 3 --max-filesize 1048576 --silent \
+		"$@" -o "$tmp/asset" -w '%{http_code}' "http://172.25.255.6:$port/$path"
+}
+
+secure() {
+	local port=$1 path=$2
+	shift 2
+	if [ -s "$profile/ca.pem" ]; then set -- --cacert "$profile/ca.pem" "$@"; fi
+	curl -q --noproxy '*' --interface "if!$dev" --ipv4 --proto '=https' \
+		--resolve "$host:$port:172.25.255.6" --pinnedpubkey "$pin" \
+		--max-time 6 --connect-timeout 3 --max-filesize 1048576 --silent \
+		"$@" -o "$tmp/asset" -w '%{http_code}' "https://$host:$port/$path"
+}
+
+asset_hash() {
+	[ "$(secure "$1" "$2")" = 200 ] || return 1
+	decompress_asset || return 1
+	local digest
+	digest=$(sha256sum "$tmp/plain")
+	[ "${digest%% *}" = "$3" ]
+}
+
+parse_jsonp() {
+	# Parse data only. Never source or eval a JavaScript response.
+	decompress_asset || return 1
+	tr -d '\r\n' <"$tmp/plain" | sed -n 's/^[[:space:]]*dr1003(\({.*}\));\{0,1\}[[:space:]]*$/\1/p' >"$tmp/json"
+	[ -s "$tmp/json" ] && jsonfilter -i "$tmp/json" -e '@' >/dev/null 2>&1
+}
+
+value() { jsonfilter -i "$tmp/json" -e "$1" 2>/dev/null; }
+
+acct_prefix=
+v=$(( ( $(date +%s) + $$ ) % 10000 + 500 ))
+b64=$(printf %s "$addr" | openssl base64 -A)
+
+if [ "$auth_mode" = https ]; then
+	asset_hash 443 a41.js "$(cat "$profile/bootstrap_sha256")" &&
+	asset_hash 443 a40.js 1edc1b7894d7a695aeb2f7714147516b9660f2f2161d22e01ba270dba644f58c || exit 1
+	code=$(secure 802 eportal/portal/page/loadConfig --get \
+		-d callback=dr1003 -d program_index= -d wlan_vlan_id=0 \
+		--data-urlencode "wlan_user_ip=$b64" -d wlan_user_ipv6= \
+		-d wlan_user_ssid= -d wlan_user_areaid= -d wlan_ac_ip= \
+		-d wlan_ap_mac=000000000000 -d gw_id=000000000000 \
+		-d jsVersion=4.X -d "v=$v" -d lang=zh) || exit 1
+	[ "$code" = 200 ] && parse_jsonp && [ "$(value '@.code')" = 1 ] || exit 1
+	[ "$(value '@.data.login_method')" = 1 ] && [ "$(value '@.data.account_prefix')" = 0 ] &&
+	[ "$(value '@.data.en_md5')" = 0 ] && [ "$(value '@.data.domain_name')" = "$host" ] &&
+	[ "$(value '@.data.program_index')" = jXvHaI1725602229 ] &&
+	[ "$(value '@.data.page_index')" = pIVVqd1725602260 ] || exit 1
+	case "$(value '@.data.enable_https')" in 1|2) ;; *) exit 1;; esac
+	[ "$(value '@.data.ep_https_port')" = 802 ] || exit 1
+	asset_hash 802 eportal/extern/jXvHaI1725602229/pIVVqd1725602260/pc.js 7b1ca86a693a77fde612422de9021980a1847dae3926fb8817d604e5bee179ec || exit 1
+	login_fn=secure; login_port=802
+else
+	[ "$(portal_http 80 a41.js)" = 200 ] && decompress_asset || exit 1
+	grep -Eq "page_data_encrypt[[:space:]]*=[[:space:]]*['\"]?0['\"]?" "$tmp/plain" || exit 1
+	code=$(portal_http 801 eportal/portal/page/loadConfig --get \
+		-d callback=dr1003 -d program_index= -d wlan_vlan_id=0 \
+		--data-urlencode "wlan_user_ip=$b64" -d wlan_user_ipv6= \
+		-d wlan_user_ssid= -d wlan_user_areaid= -d wlan_ac_ip= \
+		-d wlan_ap_mac=000000000000 -d gw_id=000000000000 \
+		-d jsVersion=4.X -d "v=$v" -d lang=zh) || exit 1
+	[ "$code" = 200 ] && parse_jsonp && [ "$(value '@.code')" = 1 ] || exit 1
+	[ "$(value '@.data.login_method')" = 1 ] && [ "$(value '@.data.en_md5')" = 0 ] || exit 1
+	case "$(value '@.data.enable_https')" in 0|2) ;; *) exit 1;; esac
+	[ "$(value '@.data.ep_http_port')" = 801 ] || exit 1
+	case "$(value '@.data.account_prefix')" in
+		0|'') acct_prefix='';;
+		1) acct_prefix=',0,';;
+		*) exit 1;;
+	esac
+	login_fn=portal_http; login_port=801
+fi
+
+[ "$mode" = login ] || exit 0
+# Secrets are read by curl from 0600 files and never appear in argv or a log.
+account=$(jsonfilter -i "$credentials" -e '@.account')
+password=$(jsonfilter -i "$credentials" -e '@.password')
+case "$account" in ''|*[!A-Za-z0-9._-]*) echo account; exit 0;; esac
+[ -n "$password" ] || { echo password; exit 0; }
+printf '%s%s%s' "$acct_prefix" "$account" "$suffix" >"$tmp/account"
+printf %s "$password" >"$tmp/password"
+unset account password
+v=$(( ( $(date +%s) + $$ + 1 ) % 10000 + 500 ))
+code=$("$login_fn" "$login_port" eportal/portal/login --get \
+	-d callback=dr1003 -d login_method=1 \
+	--data-urlencode "user_account@$tmp/account" \
+	--data-urlencode "user_password@$tmp/password" \
+	--data-urlencode "wlan_user_ip=$addr" -d wlan_user_ipv6= \
+	-d "wlan_user_mac=$mac" \
+	--data-urlencode "wlan_ac_ip=$u_acip" \
+	--data-urlencode "wlan_ac_name=$u_acname" \
+	-d jsVersion=4.2.2 -d terminal_type=1 -d lang=zh-cn -d "v=$v") ||
+	{ echo uncertain; exit 0; }
+[ "$code" = 200 ] && parse_jsonp || { echo uncertain; exit 0; }
+case "$(value '@.result')" in 1|ok) echo accepted; exit 0;; esac
+[ "$(value '@.ret_code')" = 2 ] && { echo accepted; exit 0; }
+msg=$(value '@.msg')
+case "$msg" in
+	*已经在线*|*已在线*|*'already online'*) echo accepted;;
+	*验证码*|*captcha*) echo captcha;;
+	*密码*|*password*|*口令*|*'ldap auth error'*) echo password;;
+	*设备*|*终端*|*并发*|*在线数*|*上限*|*Max*) echo device_limit;;
+	*运营商*|*ISP*) echo operator;;
+	*欠费*|*冻结*|*禁用*|*停机*|*销户*|*账号*|*用户不存在*|*'userid error'*) echo account;;
+	*系统繁忙*|*稍后再试*|*超时*|*busy*|*timeout*) echo temporary;;
+	*) echo uncertain;;
+esac

@@ -1,0 +1,30 @@
+{
+  "luci-app-campus-autologin": {
+    "description": "校园网自动认证",
+    "read": {
+      "ubus": {
+        "campus": [
+          "status",
+          "log"
+        ],
+        "network.interface": [
+          "dump"
+        ]
+      },
+      "uci": [
+        "campus_autologin"
+      ]
+    },
+    "write": {
+      "ubus": {
+        "campus": [
+          "action",
+          "credentials"
+        ]
+      },
+      "uci": [
+        "campus_autologin"
+      ]
+    }
+  }
+}

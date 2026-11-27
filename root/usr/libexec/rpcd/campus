@@ -1,0 +1,45 @@
+#!/bin/sh
+umask 077
+ctl=/usr/libexec/campus-autologin/control
+init=/etc/init.d/campus-autologin
+case "$1" in
+list) echo '{"status":{},"log":{},"action":{"name":"x"},"credentials":{"account":"x","password":"x"}}';;
+call)
+	case "$2" in
+	status)
+		running=false; boot=false; ready=false
+		"$init" running && running=true
+		"$init" enabled && boot=true
+		[ -s /etc/campus-autologin/credentials.json ] && ready=true
+		printf '{"running":%s,"boot":%s,"credentials":%s,"detail":' "$running" "$boot" "$ready"
+		"$ctl" status wireless; printf ',"wired":'; "$ctl" status wired; echo '}';;
+	log)
+		. /usr/share/libubox/jshn.sh
+		json_init; json_add_string lines "$("$ctl" log)"; json_dump;;
+	action)
+		name=$(jsonfilter -e '@.name')
+		case "$name" in
+			check|auth|clear) "$ctl" "$name" >/dev/null || exit 1;;
+			start|stop|restart|enable|disable) "$init" "$name" >/dev/null 2>&1 || exit 1;;
+			*) exit 2;;
+		esac
+		echo '{}';;
+	credentials)
+		dir=/etc/campus-autologin
+		mkdir -p "$dir" && chmod 700 "$dir" || exit 1
+		tmp=$(mktemp "$dir/.credentials.XXXXXX") || exit 1
+		trap 'rm -f "$tmp"' EXIT
+		# RPC fields are bounded. Keep them out of argv and out of the web root.
+		head -c 4097 >"$tmp"
+		[ "$(wc -c <"$tmp")" -le 4096 ] || exit 2
+		account=$(jsonfilter -i "$tmp" -e '@.account'); password=$(jsonfilter -i "$tmp" -e '@.password')
+		case "$account" in ''|*[!A-Za-z0-9._-]*) exit 2;; esac
+		[ "${#account}" -le 64 ] && [ -n "$password" ] && [ "${#password}" -le 512 ] || exit 2
+		chmod 600 "$tmp" && mv "$tmp" "$dir/credentials.json" || exit 1
+		rm -f "$dir/halt"
+		echo '{}';;
+	*) exit 2;;
+	esac;;
+*) exit 2;;
+esac
+

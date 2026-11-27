@@ -1,0 +1,189 @@
+#!/bin/sh
+umask 077
+lib=/usr/libexec/campus-autologin
+. /lib/functions.sh
+. /usr/share/libubox/jshn.sh
+. "$lib/probe.sh"
+base=/tmp/campus-autologin
+mode=${1:-wireless}
+run=$base
+case "$mode" in
+	wired) run=$base/wired;;
+	wireless) ;;
+	probe) run=$(mktemp -d /tmp/campus-probe.XXXXXX) || exit 1;;
+	*) exit 2;;
+esac
+mkdir -p "$run" && chmod 700 "$run" || exit 1
+exec 9>"$run/lock"
+flock -n 9 || exit 0
+cfg() { uci -q get "campus_autologin.main.$1"; }
+match_item() { [ "$1" != "$needle" ] || found=1; }
+listed() {
+	local found=0 needle="$2"
+	config_list_foreach main "$1" match_item
+	[ "$found" = 1 ] && [ -n "$needle" ]
+}
+number() {
+	local n
+	n=$(cfg "$1")
+	case "$n" in ''|*[!0-9]*|???????*) n=$2;; esac
+	[ "$n" -ge "$3" ] && [ "$n" -le "$4" ] || n=$2
+	printf '%s\n' "$n" | awk '{printf "%d\n", $1}'
+}
+config_read() {
+	config_load campus_autologin
+	if [ "$mode" = wired ]; then
+		iface=$(cfg wired_interface) || iface=wan
+		wired_device=$(cfg wired_device) || wired_device=eth0
+		case "$wired_device" in ''|*[!a-zA-Z0-9_.-]*) wired_device=;; esac
+	else
+		iface=$(cfg interface) || iface=wwan
+	fi
+	case "$iface" in ''|*[!a-zA-Z0-9_]*) iface=disabled;; esac
+	interval=$(number interval 60 5 86400); quick=$(number quick 8 2 300)
+	timeout=$(number timeout 4 1 20); attempts=$(number attempts 3 1 10)
+	ceiling=$(number ceiling 900 10 86400)
+}
+write_status() {
+	json_init
+	json_add_string state "$state"; json_add_string reason "$reason"
+	json_add_string interface "$iface"; json_add_string device "$dev"
+	json_add_string ssid "$ssid"; json_add_string wireless "$wireless"
+	json_add_string ipv4 "$addr"; json_add_string dns "$dns"; json_add_string internet "$public"
+	json_add_int next_check "$next"; json_add_int last_auth "$last_auth"
+	json_add_string last_result "$last_result"; json_add_int failures "$failures"
+	json_add_int updated "$(date +%s)"
+	json_dump >"$run/status.new" && mv "$run/status.new" "$run/status.json"
+}
+set_state() {
+	state=$1; reason=$2
+	# Store only fixed state and reason codes in the RAM log.
+	case "$state" in CHECKING|VERIFYING) ;; *)
+		if [ "$last_entry" != "$state/$reason" ]; then
+			printf '%s %s %s\n' "$(date '+%F %T')" "$state" "$reason" >>"$run/log"
+			last_entry="$state/$reason"
+			if [ "$(wc -c <"$run/log")" -gt 16384 ]; then tail -100 "$run/log" >"$run/log.new" && mv "$run/log.new" "$run/log"; fi
+		fi;;
+	esac
+	write_status
+}
+now_mono() { cut -d. -f1 /proc/uptime; }
+cycle() {
+	next=0; delay=$interval
+	link_info || { confirm=; [ "$state" = DISCONNECTED ] || delay=$quick; return; }
+	set_state CHECKING probing
+	connectivity; result=$?
+	case "$result" in
+		0) [ "$last_entry" = "ONLINE/public_verified" ] || rm -f /etc/campus-autologin/halt
+		   failures=0; blocked=; not_before=0; confirm=; set_state ONLINE public_verified; return;;
+		2) delay=$quick; confirm=; set_state NETWORK_ERROR "$reason"; return;;
+	esac
+	set_state PORTAL_REQUIRED observed_http_portal
+	[ "$mode" != probe ] || return
+	if [ "$manual" != 1 ]; then
+		if [ "$confirm" != "$dev/$addr/$ssid" ]; then confirm="$dev/$addr/$ssid"; confirmed_after=$(($(now_mono)+quick)); delay=$quick; return; fi
+		if [ "$(now_mono)" -lt "$confirmed_after" ]; then delay=$quick; return; fi
+	fi
+	auth_mode=$(cfg auth_mode) || auth_mode=http_campus
+	case "$auth_mode" in http_campus|https) ;; *) auth_mode=http_campus;; esac
+	if [ ! -x "$lib/site-auth" ]; then set_state PORTAL_REQUIRED secure_profile_missing; return; fi
+	if [ "$auth_mode" = https ]; then
+		profile=/etc/campus-autologin/trust
+		[ "$mode" != wired ] || profile=$profile-wired
+		if [ ! -s "$profile/hostname" ]; then set_state PORTAL_REQUIRED secure_profile_missing; return; fi
+	fi
+	if [ ! -s /etc/campus-autologin/credentials.json ]; then set_state PORTAL_REQUIRED credentials_missing; return; fi
+	if [ "$manual" != 1 ]; then
+		[ "$(cfg enabled)" = 1 ] || return
+		[ "$(cfg recover)" = 1 ] || [ "$last_auth" = 0 ] || return
+	fi
+	auth_cycle 8>"$base/auth.lock"
+}
+verify_online() {
+	local vrc
+	set_state VERIFYING checking_after_auth
+	sleep 2
+	if link_info; then
+		connectivity; vrc=$?
+		return "$vrc"
+	fi
+	return 2
+}
+mark_auth_online() {
+	rm -f /etc/campus-autologin/halt
+	failures=0; confirm=; last_result=verified
+	set_state ONLINE public_verified
+}
+auth_cycle() {
+	if ! flock -n 8; then delay=$quick; set_state COOLDOWN auth_busy; return; fi
+	if [ "$manual" = 1 ]; then rm -f /etc/campus-autologin/halt; failures=0; not_before=0; fi
+	blocked=; if [ -s /etc/campus-autologin/halt ]; then read -r blocked </etc/campus-autologin/halt; fi
+	if [ -n "$blocked" ]; then set_state AUTH_FAILED "$blocked"; return; fi
+	local mono outcome auth_reason vrc
+	mono=$(now_mono)
+	if [ "$mono" -lt "$not_before" ]; then delay=$((not_before-mono)); set_state COOLDOWN backoff; return; fi
+	if ! "$lib/site-auth" validate "$iface" "$dev" "$addr" "$ssid" "$mode"; then set_state PORTAL_REQUIRED profile_mismatch; return; fi
+	printf '%s\n' uncertain >/etc/campus-autologin/halt.new && mv /etc/campus-autologin/halt.new /etc/campus-autologin/halt || return
+	auth_reason=campus_http_portal
+	[ "$auth_mode" != https ] || auth_reason=trusted_profile
+	last_auth=$(date +%s); set_state AUTHENTICATING "$auth_reason"
+	outcome=$("$lib/site-auth" login "$iface" "$dev" "$addr" "$ssid" "$mode") || outcome=uncertain
+	case "$outcome" in
+		accepted)
+			verify_online; vrc=$?
+			if [ "$vrc" = 0 ]; then mark_auth_online; return; fi
+			if [ "$vrc" = 2 ]; then
+				sleep "$quick"
+				verify_online; vrc=$?
+				if [ "$vrc" = 0 ]; then mark_auth_online; return; fi
+			fi
+			if [ "$vrc" = 1 ] && "$lib/site-auth" validate "$iface" "$dev" "$addr" "$ssid" "$mode"; then
+				last_auth=$(date +%s); set_state AUTHENTICATING second_login
+				outcome=$("$lib/site-auth" login "$iface" "$dev" "$addr" "$ssid" "$mode") || outcome=uncertain
+				if [ "$outcome" = accepted ]; then
+					verify_online; vrc=$?
+					if [ "$vrc" != 0 ]; then sleep "$quick"; verify_online; vrc=$?; fi
+					if [ "$vrc" = 0 ]; then mark_auth_online; return; fi
+					outcome=unverified
+				fi
+			else
+				outcome=unverified
+			fi;;
+	esac
+	case "$outcome" in
+		password|captcha|account|device_limit|operator|changed|uncertain|temporary|unverified) ;;
+		*) outcome=uncertain;;
+	esac
+	failures=$((failures+1)); last_result=$outcome
+	set_state AUTH_FAILED "$outcome"
+	case "$outcome" in temporary|unverified) ;; *) blocked=$outcome; printf '%s\n' "$blocked" >/etc/campus-autologin/halt; return;; esac
+	if [ "$failures" -ge "$attempts" ]; then blocked=retry_limit; echo retry_limit >/etc/campus-autologin/halt; set_state AUTH_FAILED "$blocked"; return; fi
+	rm -f /etc/campus-autologin/halt
+	delay=$((quick << (failures-1))); [ "$delay" -le "$ceiling" ] || delay=$ceiling
+	not_before=$(($(now_mono)+delay)); set_state COOLDOWN backoff
+}
+failures=0; last_auth=0; last_result=none; not_before=0; blocked=; confirm=; last_entry=; next=0; manual=0
+if [ "$mode" = probe ]; then
+	trap 'rm -f "$run"/portal-url "$run"/headers "$run"/body "$run"/log "$run"/lock "$run"/status.json; rmdir "$run" 2>/dev/null || :' EXIT
+	config_read; iface=$2
+	case "$iface" in ''|*[!a-zA-Z0-9_]*) exit 2;; esac
+	cycle; cat "$run/status.json"; exit
+fi
+if [ -s "$run/status.json" ]; then
+	last_auth=$(jsonfilter -i "$run/status.json" -e '@.last_auth'); last_auth=${last_auth:-0}
+	last_result=$(jsonfilter -i "$run/status.json" -e '@.last_result'); last_result=${last_result:-none}
+fi
+echo "$$" >"$run/owner"
+trap 'exit 0' TERM INT
+trap '[ -z "$nap" ] || kill "$nap" 2>/dev/null; rm -f "$run/sleeper" "$run/owner"' EXIT
+while :; do
+	config_read; rm -f "$run/wake"; manual=0
+	if [ -f "$run/manual" ]; then rm -f "$run/manual"; manual=1; fi
+	cycle
+	next=$(($(date +%s)+delay)); write_status
+	sleep "$delay" 9>&- & nap=$!; echo "$nap" >"$run/sleeper"
+	if [ -e "$run/wake" ]; then kill "$nap" 2>/dev/null; fi
+	wait "$nap" 2>/dev/null
+	nap=; rm -f "$run/sleeper"
+done
+

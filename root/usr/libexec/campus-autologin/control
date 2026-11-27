@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+run=/tmp/campus-autologin
+umask 077
+if [ "$#" = 1 ]; then
+	case "$1" in
+		check|auth|clear) "$0" "$1" wireless; "$0" "$1" wired; exit;;
+		log) printf '[Ethernet 1]\n'; "$0" log wired; printf '[wwan]\n'; "$0" log wireless; exit;;
+	esac
+fi
+case "${2:-wireless}" in wireless) ;; wired) run=$run/wired;; *) exit 2;; esac
+case "${1:-}" in
+	check|auth)
+		[ -d "$run" ] && /etc/init.d/campus-autologin running || exit 1
+		[ "$1" = check ] || : >"$run/manual"
+		: >"$run/wake"
+		if [ -s "$run/sleeper" ]; then
+			read -r sleeper <"$run/sleeper" || exit 0
+			case "$sleeper" in ''|*[!0-9]*) exit 0;; esac
+			# Signal only the worker's own child, even if a PID was recycled.
+			read -r owner <"$run/owner" || exit 0
+			[ "$(awk '/^PPid:/{print $2}' /proc/"$sleeper"/status 2>/dev/null)" = "$owner" ] &&
+				[ "$(cat /proc/"$sleeper"/comm 2>/dev/null)" = sleep ] &&
+				kill "$sleeper" 2>/dev/null || :
+		fi;;
+	status) if [ -s "$run/status.json" ]; then cat "$run/status.json"; else echo '{}'; fi;;
+	log) [ ! -f "$run/log" ] || tail -n 100 "$run/log";;
+	clear) [ ! -d "$run" ] || : >"$run/log";;
+	*) exit 2;;
+esac
+

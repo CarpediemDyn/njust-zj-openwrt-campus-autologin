@@ -1,0 +1,10 @@
+#!/bin/sh
+case "$ACTION" in ifup|ifdown|ifupdate) ;; *) exit 0;; esac
+[ "$INTERFACE" = disabled ] && exit 0
+ctl=/usr/libexec/campus-autologin/control
+wire=$(uci -q get campus_autologin.main.wired_interface) || wire=wan
+wifi=$(uci -q get campus_autologin.main.interface) || wifi=disabled
+[ "$wifi" != disabled ] && [ "$INTERFACE" = "$wifi" ] && "$ctl" check wireless || :
+[ "$wire" != disabled ] && [ "$INTERFACE" = "$wire" ] && "$ctl" check wired || :
+exit 0
+
