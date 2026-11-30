@@ -3,6 +3,7 @@ umask 077
 lib=/usr/libexec/campus-autologin
 . /lib/functions.sh
 . /usr/share/libubox/jshn.sh
+. "$lib/wired-device.sh"
 . "$lib/probe.sh"
 . "$lib/schedule.sh"
 . "$lib/learn.sh"
@@ -37,8 +38,7 @@ config_read() {
 	config_load campus_autologin
 	if [ "$mode" = wired ]; then
 		iface=$(cfg wired_interface) || iface=wan
-		wired_device=$(cfg wired_device) || wired_device=eth0
-		case "$wired_device" in ''|*[!a-zA-Z0-9_.-]*) wired_device=;; esac
+		wired_device=$(cfg wired_device) || wired_device=
 	else
 		iface=$(cfg interface) || iface=wwan
 	fi
@@ -53,6 +53,7 @@ write_status() {
 	json_add_string interface "$iface"; json_add_string device "$dev"
 	json_add_string ssid "$ssid"; json_add_string wireless "$wireless"
 	json_add_string ipv4 "$addr"; json_add_string dns "$dns"; json_add_string internet "$public"
+	json_add_string basip "$detected_basip"
 	json_add_int next_check "$next"; json_add_int last_auth "$last_auth"
 	json_add_string last_result "$last_result"; json_add_int failures "$failures"
 	json_add_string schedule_clock "$schedule_clock_state"
@@ -188,7 +189,9 @@ check_link() {
 	if [ ! -s /etc/campus-autologin/credentials.json ]; then set_state PORTAL_REQUIRED credentials_missing; return; fi
 	if [ "$manual" != 1 ]; then
 		[ "$(cfg enabled)" = 1 ] || return
-		[ "$(cfg recover)" = 1 ] || [ "$last_auth" = 0 ] || return
+		recover=$(cfg recover) || recover=1
+		[ -n "$recover" ] || recover=1
+		[ "$recover" = 1 ] || [ "$last_auth" = 0 ] || return
 	fi
 	auth_cycle 8>"$base/auth.lock"
 }
@@ -276,13 +279,14 @@ auth_cycle() {
 failures=0; last_auth=0; last_result=none; not_before=0; cooldown_reason=backoff; blocked=; confirm=; last_entry=; next=0; manual=0
 schedule_clock_state=; schedule_remaining=0; schedule_next=0; schedule_tick=0
 active_learning_id=; learn_next=0
-dev=; addr=; ssid=; wireless=; dns=unknown; public=unknown
+dev=; addr=; ssid=; wireless=; dns=unknown; public=unknown; detected_basip=
 if [ "$mode" = probe ]; then
-	trap 'rm -f "$run"/portal-url "$run"/headers "$run"/body "$run"/log "$run"/lock "$run"/status.json; rmdir "$run" 2>/dev/null || :' EXIT
+	trap 'rm -f "$run"/portal-url "$run"/headers "$run"/body "$run"/log "$run"/lock "$run"/status.json "$run"/basip; rmdir "$run" 2>/dev/null || :' EXIT
 	config_read; iface=$2
 	case "$iface" in ''|*[!a-zA-Z0-9_]*) exit 2;; esac
 	cycle; cat "$run/status.json"; exit
 fi
+if [ -s "$run/basip" ]; then read -r detected_basip <"$run/basip" || detected_basip=; fi
 if [ -s "$run/status.json" ]; then
 	last_auth=$(jsonfilter -i "$run/status.json" -e '@.last_auth'); last_auth=${last_auth:-0}
 	last_result=$(jsonfilter -i "$run/status.json" -e '@.last_result'); last_result=${last_result:-none}

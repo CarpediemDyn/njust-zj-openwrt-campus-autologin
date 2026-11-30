@@ -11,7 +11,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$tmp/bin" "$tmp/etc/campus-autologin" "$tmp/tmp/campus-autologin/wired" "$tmp/sys/class/net/eth0" "$tmp/sys/class/net/apclii0" "$tmp/lib"
+mkdir -p "$tmp/bin" "$tmp/etc/campus-autologin" "$tmp/tmp/campus-autologin/wired" "$tmp/sys/class/net/eth0" "$tmp/sys/class/net/eth1" "$tmp/sys/class/net/eth2/wireless" "$tmp/sys/class/net/apclii0" "$tmp/lib"
 
 # Minimal OpenWrt /lib/functions.sh shim
 cat >"$tmp/lib/functions.sh" <<'EOF'
@@ -44,7 +44,8 @@ cat >"$tmp/bin/uci" <<'EOF'
 case "$1" in
 	campus_autologin.main.auth_mode) printf '%s\n' "${MOCK_AUTH_MODE:-http_campus}";;
 	campus_autologin.main.operator) printf '%s\n' "${MOCK_OPERATOR:-cmcc}";;
-	campus_autologin.main.wired_device) printf '%s\n' "${MOCK_WIRED_DEV:-eth0}";;
+	campus_autologin.main.wired_device) printf '%s\n' "${MOCK_WIRED_DEV-eth0}";;
+	campus_autologin.main.wired_interface) printf '%s\n' "${MOCK_WIRED_IFACE:-wan}";;
 	campus_autologin.main.basip) printf '%s\n' "${MOCK_BASIP-172.25.255.12}";;
 	*) exit 1;;
 esac
@@ -53,12 +54,19 @@ EOF
 # ubus shim
 cat >"$tmp/bin/ubus" <<'EOF'
 #!/bin/sh
-printf '{"l3_device":"%s","ipv4-address":[{"address":"%s"}]}\n' "${MOCK_DEV:-eth0}" "${MOCK_ADDR:-192.0.2.10}"
+if [ "${MOCK_NO_L3:-0}" = 1 ]; then
+	printf '{"device":"%s","ipv4-address":[{"address":"%s"}]}\n' "${MOCK_DEV:-eth0}" "${MOCK_ADDR:-192.0.2.10}"
+else
+	printf '{"l3_device":"%s","ipv4-address":[{"address":"%s"}]}\n' "${MOCK_DEV:-eth0}" "${MOCK_ADDR:-192.0.2.10}"
+fi
 EOF
 
 # iw shim
 cat >"$tmp/bin/iw" <<'EOF'
 #!/bin/sh
+if [ "${3:-}" = info ]; then
+	case "${2:-}" in apclii0) exit 0;; *) exit 1;; esac
+fi
 printf 'Connected to 00:11:22:33:44:55 (on %s)\n\tSSID: %s\n' "${2:-apclii0}" "${MOCK_LIVE_SSID:-xx-xxx-5G}"
 EOF
 
@@ -257,10 +265,13 @@ sed \
 	"$base/root/usr/libexec/campus-autologin/site-auth" >"$tmp/site-auth"
 chmod +x "$tmp/site-auth"
 cp "$base/root/usr/libexec/campus-autologin/schedule.sh" "$tmp/schedule.sh"
+sed -e "s|/sys/class/net|$tmp/sys/class/net|g" "$base/root/usr/libexec/campus-autologin/wired-device.sh" >"$tmp/wired-device.sh"
 
 printf '1\n' >"$tmp/sys/class/net/eth0/carrier"
 printf '02:00:00:00:00:01\n' >"$tmp/sys/class/net/eth0/address"
 printf '02:00:00:00:00:02\n' >"$tmp/sys/class/net/apclii0/address"
+printf '1\n' >"$tmp/sys/class/net/eth1/carrier"; printf '02:00:00:00:00:03\n' >"$tmp/sys/class/net/eth1/address"
+printf '1\n' >"$tmp/sys/class/net/eth2/carrier"; printf '02:00:00:00:00:04\n' >"$tmp/sys/class/net/eth2/address"
 
 cat >"$tmp/etc/campus-autologin/credentials.json" <<'EOF'
 {"account":"20260001","password":"SecretPwd&a=1+2%3# !"}
@@ -445,5 +456,37 @@ printf '{"id":"test","deadline":999999999}\n' >"$tmp/tmp/campus-autologin/learn.
 out=$(MOCK_QUIET=1 CAMPUS_SCHEDULE_GUARD=1 CAMPUS_LEARN_ID=test run_auth login wan eth0 192.0.2.10 '' wired)
 [ "$out" = accepted ] && grep -q '"/eportal/portal/login"' "$tmp/requests.jsonl" || exit 1
 echo 'quiet_guard_at_portal_submit OK'
+
+# 7. Wired NIC is auto-detected from the selected interface (override empty or "auto").
+set_url() { printf '%s\n' "$1" >"$tmp/tmp/campus-autologin/wired/portal-url"; }
+eth1_url='http://172.25.255.6/a79.htm?wlanuserip=192.0.2.11&wlanacname=&basip=172.25.255.12&usermac=02-00-00-00-00-03'
+set_url "$eth1_url"; printf '{}' >"$tmp/state.json"
+for override in auto ''; do
+	MOCK_WIRED_DEV="$override" MOCK_DEV=eth1 MOCK_ADDR=192.0.2.11 run_auth validate wan eth1 192.0.2.11 '' wired ||
+		{ echo "auto wired device failed for override '$override'"; exit 1; }
+done
+MOCK_WIRED_DEV=auto MOCK_NO_L3=1 MOCK_DEV=eth1 MOCK_ADDR=192.0.2.11 run_auth validate wan eth1 192.0.2.11 '' wired ||
+	{ echo "device fallback failed"; exit 1; }
+printf 'wired_device_auto OK\n'
+expect_fail wired_pinned_mismatch env MOCK_WIRED_DEV=eth0 MOCK_DEV=eth1 MOCK_ADDR=192.0.2.11 "$tmp/site-auth" validate wan eth1 192.0.2.11 '' wired
+expect_fail wired_requested_dev_differs env MOCK_WIRED_DEV=auto MOCK_DEV=eth1 MOCK_ADDR=192.0.2.11 "$tmp/site-auth" validate wan eth0 192.0.2.11 '' wired
+expect_fail wired_auto_rejects_wireless_name env MOCK_WIRED_DEV=auto MOCK_DEV=apclii0 MOCK_ADDR=192.0.2.11 "$tmp/site-auth" validate wan apclii0 192.0.2.11 '' wired
+expect_fail wired_auto_rejects_wireless_sysfs env MOCK_WIRED_DEV=auto MOCK_DEV=eth2 MOCK_ADDR=192.0.2.11 "$tmp/site-auth" validate wan eth2 192.0.2.11 '' wired
+expect_fail wired_auto_rejects_loopback env MOCK_WIRED_DEV=auto MOCK_DEV=lo MOCK_ADDR=192.0.2.11 "$tmp/site-auth" validate wan lo 192.0.2.11 '' wired
+expect_fail wired_other_interface env MOCK_WIRED_IFACE=lan MOCK_WIRED_DEV=auto MOCK_DEV=eth1 MOCK_ADDR=192.0.2.11 "$tmp/site-auth" validate wan eth1 192.0.2.11 '' wired
+
+# 8. basip is read from the portal redirect when the setting is empty or "auto".
+set_url 'http://172.25.255.6/a79.htm?wlanuserip=192.0.2.10&wlanacname=&basip=172.25.255.14&usermac=02-00-00-00-00-01'
+for setting in auto ''; do
+	rm -f "$tmp/tmp/campus-autologin/wired/basip"
+	MOCK_BASIP="$setting" run_auth validate wan eth0 192.0.2.10 '' wired || { echo "basip auto failed for '$setting'"; exit 1; }
+	[ "$(cat "$tmp/tmp/campus-autologin/wired/basip")" = 172.25.255.14 ] || { echo "basip not recorded for '$setting'"; exit 1; }
+done
+printf 'basip_auto_from_portal OK\n'
+expect_fail basip_explicit_mismatch env MOCK_BASIP=172.25.255.12 "$tmp/site-auth" validate wan eth0 192.0.2.10 '' wired
+for bad in evil 300.1.1.1 1.2.3; do
+	set_url "http://172.25.255.6/a79.htm?wlanuserip=192.0.2.10&wlanacname=&basip=$bad&usermac=02-00-00-00-00-01"
+	expect_fail "basip_malformed_$bad" env MOCK_BASIP=auto "$tmp/site-auth" validate wan eth0 192.0.2.10 '' wired
+done
 
 echo "ALL site-auth FIXTURES PASSED"

@@ -122,7 +122,7 @@ fi
 exit 2
 EOF
 
-for mod in probe.sh schedule.sh learn.sh; do
+for mod in wired-device.sh probe.sh schedule.sh learn.sh; do
 	cp "$base/root/usr/libexec/campus-autologin/$mod" "$tmp/libexec/campus-autologin/$mod"
 done
 chmod +x "$tmp/bin/"* "$tmp/libexec/campus-autologin/site-auth"
@@ -183,6 +183,8 @@ printf '1\n1\n0\n' >"$tmp/conn.seq"
 	logins=$(grep -c '^login$' "$tmp/site_auth.calls")
 	[ "$logins" = 2 ] || { echo "case1 expected 2 logins, got $logins"; exit 1; }
 	grep -q 'AUTHENTICATING second_login' "$tmp/tmp/campus-autologin/wired/log" || { echo "case1 missing second_login log"; exit 1; }
+	detected_basip=172.25.255.14; write_status
+	grep -q '"basip":"172.25.255.14"' "$tmp/tmp/campus-autologin/wired/status.json" || { echo "case1 status.json missing basip"; exit 1; }
 )
 printf 'two_step_eviction OK\n'
 

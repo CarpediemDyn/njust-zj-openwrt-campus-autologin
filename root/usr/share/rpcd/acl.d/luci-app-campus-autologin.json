@@ -1,6 +1,6 @@
 {
   "luci-app-campus-autologin": {
-    "description": "校园网自动认证",
+    "description": "校园网自动登录",
     "read": {
       "ubus": {
         "campus": [

@@ -1,6 +1,6 @@
 {
   "admin/services/campus-autologin": {
-    "title": "校园网自动认证",
+    "title": "校园网自动登录",
     "order": 75,
     "action": {
       "type": "view",

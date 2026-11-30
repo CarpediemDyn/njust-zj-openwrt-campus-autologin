@@ -37,10 +37,111 @@ if [ "${1:-}" = learn ]; then
 	esac
 	exit
 fi
+if [ "${1:-}" = detect ]; then
+	# Read-only snapshot of everything the LuCI page auto-detects or shows as locked.
+	set +eu
+	lib=/usr/libexec/campus-autologin
+	. /usr/share/libubox/jshn.sh
+	. "$lib/wired-device.sh"
+	cfgv() { uci -q get "campus_autologin.main.$1"; }
+	valid_v4() {
+		printf '%s\n' "$1" | awk -F. 'NF==4 {for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i>255) exit 1; ok=1} END{if(!ok) exit 1}'
+	}
+	num() {
+		local n
+		n=$(cfgv "$1") || n=
+		case "$n" in ''|*[!0-9]*|???????*) n=$2;; esac
+		[ "$n" -ge "$3" ] && [ "$n" -le "$4" ] || n=$2
+		printf '%s\n' "$n" | awk '{printf "%d\n", $1}'
+	}
+	wired=$(cfgv wired_interface) || wired=wan
+	case "$wired" in ''|*[!a-zA-Z0-9_]*) wired=disabled;; esac
+	wireless=$(cfgv interface) || wireless=wwan
+	case "$wireless" in ''|*[!a-zA-Z0-9_]*) wireless=disabled;; esac
+	wired_pinned=$(cfgv wired_device) || wired_pinned=
+	wdev=; wreason=
+	if [ "$wired" = disabled ]; then
+		wreason=wired_disabled
+	else
+		net_status=$(ubus call "network.interface.$wired" status 2>/dev/null) || net_status='{}'
+		if resolve_wired_device "$net_status" auto "$wired"; then wdev=$dev; else wreason=$reason; fi
+	fi
+	sdev=; sssid=
+	try_station() {
+		local link
+		case "$1" in ''|*[!a-zA-Z0-9_.-]*) return 1;; esac
+		link=$(iw dev "$1" link 2>/dev/null)
+		case "$link" in
+			'Connected to '*)
+				sdev=$1
+				sssid=$(printf '%s\n' "$link" | sed -n 's/^[[:space:]]*SSID: //p' | head -1)
+				return 0;;
+		esac
+		return 1
+	}
+	for ifc in "$wireless" wwan; do
+		case "$ifc" in ''|disabled) continue;; esac
+		ns=$(ubus call "network.interface.$ifc" status 2>/dev/null) || continue
+		d=$(jsonfilter -s "$ns" -e '@.l3_device' 2>/dev/null) || d=
+		[ -n "$d" ] || d=$(jsonfilter -s "$ns" -e '@.device' 2>/dev/null) || d=
+		if try_station "$d"; then break; fi
+	done
+	if [ -z "$sdev" ]; then
+		for nic in $(iw dev 2>/dev/null | awk '/Interface /{d=$2} /type managed/{print d}'); do
+			if try_station "$nic"; then break; fi
+		done
+	fi
+	if [ -z "$sdev" ] && [ -s "$run/status.json" ]; then
+		sdev=$(jsonfilter -i "$run/status.json" -e '@.device' 2>/dev/null) || sdev=
+		sssid=$(jsonfilter -i "$run/status.json" -e '@.ssid' 2>/dev/null) || sssid=
+		[ -n "$sssid" ] || sdev=
+	fi
+	portal_basip=
+	for path in "$run/wired/basip" "$run/basip"; do
+		[ -s "$path" ] || continue
+		read -r portal_basip <"$path" || portal_basip=
+		if valid_v4 "$portal_basip"; then break; fi
+		portal_basip=
+	done
+	cfg_basip=$(cfgv basip) || cfg_basip=
+	basip=172.25.255.12; basip_source=default
+	if [ -n "$portal_basip" ]; then
+		basip=$portal_basip; basip_source=portal
+	elif [ -n "$cfg_basip" ] && [ "$cfg_basip" != auto ] && valid_v4 "$cfg_basip"; then
+		basip=$cfg_basip; basip_source=config
+	fi
+	auth_mode=$(cfgv auth_mode) || auth_mode=
+	case "$auth_mode" in http_campus|https) ;; *) auth_mode=http_campus;; esac
+	servers=$(cfgv server) || servers=
+	[ -n "$servers" ] || servers=172.25.255.6
+	recover=$(cfgv recover) || recover=1
+	case "$recover" in 0|1) ;; *) recover=1;; esac
+	json_init
+	json_add_string wired_interface "$wired"
+	json_add_string wired_device "$wdev"
+	json_add_string wired_device_reason "$wreason"
+	json_add_string wired_device_config "$wired_pinned"
+	json_add_string wireless_interface "$wireless"
+	json_add_string wireless_device "$sdev"
+	json_add_string wireless_ssid "$sssid"
+	json_add_string basip "$basip"
+	json_add_string basip_source "$basip_source"
+	json_add_string basip_config "$cfg_basip"
+	json_add_string auth_mode "$auth_mode"
+	json_add_string server "$servers"
+	json_add_int recover "$recover"
+	json_add_int interval "$(num interval 60 5 86400)"
+	json_add_int quick "$(num quick 8 2 300)"
+	json_add_int timeout "$(num timeout 4 1 20)"
+	json_add_int attempts "$(num attempts 3 1 10)"
+	json_add_int ceiling "$(num ceiling 900 10 86400)"
+	json_dump
+	exit 0
+fi
 if [ "$#" = 1 ]; then
 	case "$1" in
 		check|auth|clear) "$0" "$1" wireless; "$0" "$1" wired; exit;;
-		log) printf '[Ethernet 1]\n'; "$0" log wired; printf '[wwan]\n'; "$0" log wireless; exit;;
+		log) printf '[有线校园网]\n'; "$0" log wired; printf '[无线中继]\n'; "$0" log wireless; exit;;
 	esac
 fi
 case "${2:-wireless}" in wireless) ;; wired) run=$run/wired;; *) exit 2;; esac

@@ -2,11 +2,11 @@ config campus 'main'
 	option enabled '0'
 	option auth_mode 'http_campus'
 	option wired_interface 'wan'
-	option wired_device 'eth0'
+	option wired_device 'auto'
 	option interface 'disabled'
-	list ssid 'xx-xxx-5G'
+	# Optional: list ssid 'Your-Campus-WiFi' (add from the LuCI page after the relay connects)
 	list server '172.25.255.6'
-	option basip '172.25.255.12'
+	option basip 'auto'
 	option operator 'cmcc'
 	option interval '60'
 	option quick '8'
@@ -17,4 +17,3 @@ config campus 'main'
 
 # Optional anonymous schedule sections use name, enabled, days (1=Monday),
 # off_time and on_time (HH:MM). No quiet windows are installed by default.
-

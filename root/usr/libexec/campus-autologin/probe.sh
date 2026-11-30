@@ -12,17 +12,21 @@ link_info() {
 		set_state DISCONNECTED wireless_disabled; return 1
 	fi
 	net=$(ubus call "network.interface.$iface" status 2>/dev/null) || net='{}'
-	dev=$(jval '@.l3_device')
 	addr=$(jval '@["ipv4-address"][0].address')
-	case "$dev" in *[!a-zA-Z0-9_.-]*) dev=;; esac
+	if [ "$mode" != wired ]; then
+		dev=$(jval '@.l3_device')
+		case "$dev" in *[!a-zA-Z0-9_.-]*) dev=;; esac
+	fi
 	if [ "$mode" = probe ]; then wireless=wired
 	elif [ "$mode" = wired ]; then
 		wireless=wired
-		if [ -z "$wired_device" ] || [ "$(cat "/sys/class/net/$wired_device/carrier" 2>/dev/null)" != 1 ]; then
-			set_state DISCONNECTED no_carrier; return 1
+		if ! resolve_wired_device "$net" "$wired_device" "$iface"; then
+			if [ "$reason" = wired_device_unavailable ]; then set_state DISCONNECTED "$reason"
+			else set_state NETWORK_ERROR "$reason"; fi
+			return 1
 		fi
-		if [ -n "$dev" ] && [ "$dev" != "$wired_device" ]; then
-			set_state NETWORK_ERROR wired_device_mismatch; return 1
+		if [ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" != 1 ]; then
+			set_state DISCONNECTED no_carrier; return 1
 		fi
 	else
 		station=$dev
@@ -70,17 +74,30 @@ resolve_host() {
 	done
 	return 1
 }
+# Remember the access gateway (basip) advertised by the portal redirect. It is only
+# stored for display and for the auto-detect fallback; site-auth still re-validates it.
+save_portal_basip() {
+	local params b
+	case "$1" in *\?*) ;; *) return 0;; esac
+	params=${1#*\?}
+	b=$(printf '%s' "$params" | tr '&' '\n' | sed -n 's/^basip=//p' | head -1)
+	if [ -n "$b" ] && valid_v4 "$b"; then
+		detected_basip=$b
+		printf '%s\n' "$b" >"$run/basip"
+	fi
+	return 0
+}
 intercepted() {
 	# Never navigate to a URL supplied by the hotspot. Match an exact authority,
 	# an observed path, and the redirect form used by this deployment.
 	local reference
 	reference=$(tr -d '\r' <"$run/headers" | sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' | head -1)
 	case "$reference" in
-		http://172.25.255.6/a79.htm|http://172.25.255.6/a79.htm\?*) printf '%s\n' "$reference" >"$run/portal-url"; return 0;;
+		http://172.25.255.6/a79.htm|http://172.25.255.6/a79.htm\?*) printf '%s\n' "$reference" >"$run/portal-url"; save_portal_basip "$reference"; return 0;;
 	esac
 	reference=$(tr -d '\r\n' <"$run/body" | sed -nE "s#.*(location(\\.href)?[[:space:]]*=|location\\.replace\\(|[Uu][Rr][Ll]=)[[:space:]]*['\"]?(http://172\\.25\\.255\\.6/a79\\.htm(\\?[^'\"<>[:space:]]*)?)['\"].*#\\3#p" | head -1)
 	case "$reference" in
-		http://172.25.255.6/a79.htm|http://172.25.255.6/a79.htm\?*) printf '%s\n' "$reference" >"$run/portal-url"; return 0;;
+		http://172.25.255.6/a79.htm|http://172.25.255.6/a79.htm\?*) printf '%s\n' "$reference" >"$run/portal-url"; save_portal_basip "$reference"; return 0;;
 	esac
 	return 1
 }

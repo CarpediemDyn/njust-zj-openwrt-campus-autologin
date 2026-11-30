@@ -51,7 +51,16 @@ esac
 credentials=$dir/credentials.json
 is_root_0600 "$credentials" || exit 1
 net=$(ubus call "network.interface.$iface" status) || exit 1
-[ "$(jsonfilter -s "$net" -e '@.l3_device')" = "$dev" ] &&
+if [ "$requirement" = device ]; then
+	. "$(dirname "$0")/wired-device.sh"
+	configured_iface=$(uci -q get campus_autologin.main.wired_interface) || configured_iface=wan
+	[ "$iface" = "$configured_iface" ] || exit 1
+	configured_dev=$(uci -q get campus_autologin.main.wired_device) || configured_dev=
+	requested_dev=$dev
+	resolve_wired_device "$net" "$configured_dev" "$iface" && [ "$dev" = "$requested_dev" ] || exit 1
+else
+	[ "$(jsonfilter -s "$net" -e '@.l3_device')" = "$dev" ] || exit 1
+fi
 [ "$(jsonfilter -s "$net" -e '@["ipv4-address"][0].address')" = "$addr" ] || exit 1
 
 if [ "$auth_mode" = https ]; then
@@ -70,13 +79,9 @@ if [ "$requirement" = ssid ]; then
 	[ "$(iw dev "$dev" link | sed -n 's/^[[:space:]]*SSID: //p' | head -1)" = "$ssid" ] || exit 1
 else
 	if [ "$auth_mode" = https ]; then
-		expected_dev=$(cat "$profile/device")
+		[ "$dev" = "$(cat "$profile/device")" ] || exit 1
 		is_root_file "$profile/basip" || exit 1
-	else
-		expected_dev=$(uci -q get campus_autologin.main.wired_device) || expected_dev=eth0
-		[ -n "$expected_dev" ] || expected_dev=eth0
 	fi
-	[ -n "$expected_dev" ] && [ "$dev" = "$expected_dev" ] &&
 	[ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" = 1 ] || exit 1
 fi
 
@@ -105,6 +110,9 @@ case "$url" in
 		case "$u_acip" in *[!0-9.]*) exit 1;; esac
 		case "$u_acname" in *[!a-zA-Z0-9_.-]*) exit 1;; esac
 		u_basip=$(param basip)
+		if [ -n "$u_basip" ]; then
+			printf '%s\n' "$u_basip" | awk -F. 'NF==4 {for(i=1;i<=4;i++) if($i !~ /^[0-9]+$/ || $i>255) exit 1; ok=1} END{if(!ok) exit 1}' || exit 1
+		fi
 		if [ "$auth_mode" = https ]; then
 			[ -z "$u_acname$u_acip" ] || exit 1
 			[ -n "$u_ip" ] && [ -n "$u_mac" ] || exit 1
@@ -115,9 +123,11 @@ case "$url" in
 			fi
 		else
 			cfg_basip=$(uci -q get campus_autologin.main.basip 2>/dev/null) || cfg_basip=
-			if [ -n "$cfg_basip" ] && [ -n "$u_basip" ]; then
+			# Empty or "auto" means: accept the (validated) gateway advertised by the portal redirect.
+			if [ -n "$cfg_basip" ] && [ "$cfg_basip" != auto ] && [ -n "$u_basip" ]; then
 				[ "$u_basip" = "$cfg_basip" ] || exit 1
 			fi
+			[ -z "$u_basip" ] || printf '%s\n' "$u_basip" >"$run/basip" 2>/dev/null || :
 		fi;;
 	*)
 		[ "$auth_mode" = http_campus ] || exit 1;;

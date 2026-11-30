@@ -12,7 +12,9 @@ call)
 		"$init" enabled && boot=true
 		[ -s /etc/campus-autologin/credentials.json ] && ready=true
 		printf '{"running":%s,"boot":%s,"credentials":%s,"detail":' "$running" "$boot" "$ready"
-		"$ctl" status wireless; printf ',"wired":'; "$ctl" status wired; echo '}';;
+		"$ctl" status wireless; printf ',"wired":'; "$ctl" status wired
+		printf ',"detected":'; "$ctl" detect || printf '{}'
+		echo '}';;
 	log)
 		. /usr/share/libubox/jshn.sh
 		json_init; json_add_string lines "$("$ctl" log)"; json_dump;;
