@@ -15,3 +15,6 @@ config campus 'main'
 	option ceiling '900'
 	option recover '1'
 
+# Optional anonymous schedule sections use name, enabled, days (1=Monday),
+# off_time and on_time (HH:MM). No quiet windows are installed by default.
+

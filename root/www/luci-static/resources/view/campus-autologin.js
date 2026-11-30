@@ -9,12 +9,14 @@ const status = rpc.declare({ object: 'campus', method: 'status', expect: {} });
 const log = rpc.declare({ object: 'campus', method: 'log', expect: {} });
 const act = rpc.declare({ object: 'campus', method: 'action', reject: true, params: ['name'] });
 const saveCredentials = rpc.declare({ object: 'campus', method: 'credentials', reject: true, params: ['account', 'password'] });
+const getLearning = rpc.declare({ object: 'campus', method: 'learn_status', expect: {} });
+const learn = rpc.declare({ object: 'campus', method: 'learn', reject: true, params: ['name', 'group', 'days', 'id'] });
 const dumpInterfaces = rpc.declare({ object: 'network.interface', method: 'dump', expect: { interface: [] } });
 const states = {
 	DISCONNECTED: '上游未连接', CONNECTING: '无线关联中', NO_IP: '等待 DHCP',
 	CHECKING: '检测中', PORTAL_REQUIRED: '需要门户认证', AUTHENTICATING: '正在认证',
 	VERIFYING: '正在验证公网', ONLINE: '公网已验证', NETWORK_ERROR: '网络异常',
-	AUTH_FAILED: '认证失败', COOLDOWN: '退避等待'
+	AUTH_FAILED: '认证失败', COOLDOWN: '退避等待', QUIET_WINDOW: '定时断网静默'
 };
 const reasons = {
 	no_association: '未关联上游热点', no_carrier: '未检测到网线链路',
@@ -29,20 +31,86 @@ const reasons = {
 	second_login: '正在进行二次认证（清理被顶下后的残留会话）',
 	secure_profile_missing: '缺少经核验的 HTTPS 认证配置', profile_mismatch: '安全配置、门户或动态参数未通过核验',
 	password: '账号或密码错误', captcha: '需要验证码', account: '账号状态异常', device_limit: '设备数受限',
-	operator: '运营商不符', uncertain: '提交结果未知，已停止重试', temporary: '服务器暂时繁忙',
+	operator: '运营商不符', uncertain: '提交结果未知', temporary: '服务器暂时繁忙',
 	unverified: '门户接受登录，公网复验未通过', retry_limit: '达到重试上限',
-	backoff: '等待下次尝试', verified: '认证后公网已验证', none: '尚无认证记录'
+	scheduled_blackout: '按定时规则暂停自动认证', learn_retry: '正在检测，等待下次探测',
+	backoff: '等待下次尝试', retry_cooldown: '达到连续失败次数，进入长间隔自动重试等待', verified: '认证后公网已验证', none: '尚无认证记录'
 };
 function dateText(s) { return s ? new Date(s * 1000).toLocaleString() : '—'; }
 function button(text, handler) {
 	return E('button', { type: 'button', 'class': 'btn cbi-button', click: ui.createHandlerFn(null, handler) }, text);
 }
+const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const validTime = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/;
+
+function nameError(value) {
+	return value.trim() && new TextEncoder().encode(value.trim()).length <= 128 &&
+		!/[\u0000-\u001f\u007f]/.test(value) ? true : '请填写有效的分组名称（最多 128 字节）';
+}
+
+function durationText(seconds) {
+	seconds = Math.max(0, Number(seconds) || 0);
+	return Math.floor(seconds / 3600) + ' 小时 ' + Math.floor(seconds % 3600 / 60) + ' 分钟';
+}
+
+function learningCard(map, serviceRunning, initial, refresh) {
+	const summary = E('p', { 'aria-live': 'polite' });
+	const group = E('input', { type: 'text', 'class': 'cbi-input-text', 'aria-label': '分组名称', placeholder: '分组名称' });
+	const choices = Object.fromEntries(weekdays.map((label, i) => [String(i + 1), label]));
+	const days = new ui.Dropdown([], choices, {
+		multiple: true, optional: true, display_items: 2, select_placeholder: '选择生效日期'
+	});
+	const start = button('开始 24 小时检测', async () => { await learn('start'); await refresh(); });
+	const stop = button('停止检测', async () => { await learn('stop'); await refresh(); });
+	let result = initial || {};
+	const save = button('保存到生效日期', async () => {
+		const name = group.value.trim(), selected = L.toArray(days.getValue());
+		const validation = nameError(name);
+		if (validation !== true) throw new Error(validation);
+		if (!selected.length) throw new Error('请至少选择一天');
+		await learn('apply', name, selected.join(','), result.id);
+		window.location.reload();
+	});
+	const fields = E('div', { style: 'display:flex;gap:.5em;flex-wrap:wrap;align-items:center' },
+		[group, days.render(), save]);
+	const node = E('details', { style: 'margin:.6em 0 1em' }, [
+		E('summary', {}, '自动检测断网与来网时间（24h）'),
+		summary, E('div', {}, [start, ' ', stop]), fields
+	]);
+	function draw(data) {
+		result = data || {};
+		const running = result.status === 'running';
+		const complete = result.status === 'completed';
+		const suffix = result.detected_off_time ? '，已识别断网时间 ' + result.detected_off_time : '';
+		const messages = {
+			running: '检测中（' + (result.worker === 'wired' ? '有线' : '无线') + '） · 已运行 ' +
+				durationText(result.elapsed) + ' · 剩余 ' + durationText(result.remaining) + suffix,
+			completed: '检测完成 · ' + result.detected_off_time + ' ～ ' + result.detected_on_time,
+			no_outage: '24 小时内未检测到持续断网时段',
+			no_recovery: '24 小时内未检测到来网时间' + suffix,
+			stopped: '检测已停止'
+		};
+		const applicable = complete && result.detected_off_time !== result.detected_on_time;
+		const message = (messages[result.status] || '未运行') +
+			(complete && !applicable ? '（两个时间落在同一分钟，请手动调整后新增规则）' : '');
+		if (summary.textContent !== message) summary.textContent = message;
+		start.hidden = running;
+		start.disabled = !!map.readonly || !serviceRunning();
+		stop.hidden = !running;
+		stop.disabled = !!map.readonly;
+		fields.hidden = !applicable || !!map.readonly;
+		fields.style.display = fields.hidden ? 'none' : 'flex';
+	}
+	node.open = ['running', 'completed'].includes(result.status);
+	return { node, draw };
+}
+
 return view.extend({
 	load: function() {
 		// GL.iNet's /ubus/ redirects to the vendor UI. Use the authenticated
 		// LuCI dispatcher for this view, including its form and interface dump calls.
 		if (rpc.getBaseURL() === '/ubus/') rpc.setBaseURL(L.url('admin/ubus'));
-		return Promise.all([status(), dumpInterfaces()]);
+		return Promise.all([status(), dumpInterfaces(), getLearning()]);
 	},
 	render: async function(data) {
 		const map = new form.Map('campus_autologin', '校园网自动认证');
@@ -86,6 +154,42 @@ return view.extend({
 			['ceiling','退避上限（秒）',10,86400]]) {
 			const opt = field(form.Value, key, title); opt.datatype = 'range(' + lo + ',' + hi + ')'; opt.rmempty = false;
 		}
+		const schedules = map.section(form.TableSection, 'schedule', '定时断网静默时段');
+		schedules.anonymous = true;
+		schedules.addremove = true;
+		const enabled = schedules.option(form.Flag, 'enabled', '启用');
+		enabled.default = '0';
+		enabled.rmempty = false;
+		const name = schedules.option(form.Value, 'name', '分组名称');
+		name.rmempty = false;
+		name.validate = (sid, value) => nameError(value);
+		const dayField = schedules.option(form.MultiValue, 'days', '生效日期');
+		dayField.rmempty = false;
+		dayField.display_size = 2;
+		dayField.placeholder = '选择日期';
+		weekdays.forEach((label, i) => dayField.value(String(i + 1), label));
+		dayField.validate = (sid, value) =>
+			L.toArray(value).length > 0 && L.toArray(value).every(day => /^[1-7]$/.test(day)) || '请至少选择一天';
+		const off = schedules.option(form.Value, 'off_time', '断网时间');
+		const on = schedules.option(form.Value, 'on_time', '来网时间');
+		for (const [field, other, example] of [[off, on, '23:30'], [on, off, '06:00']]) {
+			field.rmempty = false;
+			field.placeholder = example;
+			field.size = 5;
+			field.onchange = (event, sid) => other.getUIElement(sid)?.triggerValidation();
+			field.validate = (sid, value) => {
+				if (!validTime.test(value)) return '请输入 24 小时时间（HH:MM）';
+				return value !== other.formvalue(sid) || '断网与来网时间不能相同';
+			};
+		}
+		let running = !!data[0].running;
+		const learning = learningCard(map, () => running, data[2], refresh);
+		const renderSchedules = schedules.render.bind(schedules);
+		schedules.render = async () => {
+			const element = await renderSchedules();
+			element.insertBefore(learning.node, element.querySelector('.cbi-section-table'));
+			return element;
+		};
 		const live = E('div'), record = E('pre', {style:'white-space:pre-wrap;max-height:18em;overflow:auto'});
 		const boot = E('input', {type:'checkbox'});
 		const account = E('input',{type:'text', autocomplete:'off', placeholder:'校园网账号'});
@@ -94,6 +198,7 @@ return view.extend({
 		const secureUi = window.location.protocol === 'https:';
 		function draw(result) {
 			
+			running = !!result.running;
 			boot.checked = !!result.boot;
 			stored.textContent = result.credentials ? '已保存凭据' : '尚未保存凭据';
 			function rows(d) { return [
@@ -103,7 +208,8 @@ return view.extend({
 				['互联网',({online:'已验证',unverified:'未验证'})[d.internet]||'待检测'],
 				['认证状态',states[d.state]],['原因',reasons[d.reason]||d.reason],['上次认证',dateText(d.last_auth)],
 				['上次结果',reasons[d.last_result]||d.last_result],['连续认证失败',d.failures],
-				['下次检测',result.running?dateText(d.next_check):'—']
+				['下次检测',result.running?dateText(d.next_check):'—'],
+				...(d.schedule_clock === 'unsynced' ? [['定时规则', '路由器时间尚未同步，暂时跳过静默时段']] : [])
 			]; }
 			function table(d) {
 				return E('table',{'class':'table'},rows(d || {}).map(p=>E('tr',{'class':'tr'},[
@@ -112,13 +218,17 @@ return view.extend({
 			live.replaceChildren(E('h4',{},'有线校园网'),table(result.wired),
 				E('h4',{},'无线中继'),table(result.detail));
 		}
-		async function refresh(){ draw(await status()); }
+		async function refresh(){
+			const [current, detection] = await Promise.all([status(), getLearning()]);
+			draw(current); learning.draw(detection);
+		}
 		async function command(name){ await act(name); await refresh(); }
 		boot.addEventListener('change',async()=>{ try { await command(boot.checked?'enable':'disable'); }
 			catch(e){ui.addNotification(null,E('p',{},String(e))); await refresh();} });
-		draw(data[0]); poll.add(refresh,5);
+		const formNode = await map.render();
+		draw(data[0]); learning.draw(data[2]); poll.add(refresh,5);
 		const httpsUrl = 'https://' + window.location.host + window.location.pathname + window.location.search;
-		return E('div',{},[await map.render(), E('h3',{},'实时状态'),live,
+		return E('div',{},[formNode, E('h3',{},'实时状态'),live,
 			E('label',{},[boot,' 开机启动']),E('div',{'class':'cbi-section'},[
 				...Object.entries({check:'立即检测',auth:'手动认证',start:'启动',stop:'停止',restart:'重启'}).map(([k,v])=>button(v,()=>command(k)))
 			]),E('h3',{},'校园网凭据'),E('p',{},[stored,'。同时填写账号和密码可替换已保存的凭据（只需填原始账号，后缀由上方运营商选项自动附加）。']),

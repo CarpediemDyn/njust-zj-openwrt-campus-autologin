@@ -2,6 +2,41 @@
 set -eu
 run=/tmp/campus-autologin
 umask 077
+if [ "${1:-}" = learn ]; then
+	# OpenWrt's jshn helpers read unset variables while decoding JSON.
+	set +u
+	base=$run
+	learn_dir=/etc/campus-autologin
+	lib=/usr/libexec/campus-autologin
+	. /usr/share/libubox/jshn.sh
+	. "$lib/schedule.sh"
+	. "$lib/learn.sh"
+	action=${2:-status}
+	mono=$(cut -d. -f1 /proc/uptime)
+	case "$action" in
+	status) learn_status "$mono";;
+	start)
+		/etc/init.d/campus-autologin running || exit 1
+		wired=$(uci -q get campus_autologin.main.wired_interface) || wired=wan
+		wireless=$(uci -q get campus_autologin.main.interface) || wireless=wwan
+		case "$wired" in ''|disabled|*[!a-zA-Z0-9_]*)
+			case "$wireless" in ''|disabled|*[!a-zA-Z0-9_]*) exit 2;; esac
+			worker=wireless;;
+		*) worker=wired;;
+		esac
+		mkdir -p "$base" && chmod 700 "$base" || exit 1
+		learn_command start "$mono" "$worker"
+		"$0" check >/dev/null 2>&1 || :;;
+	stop|apply)
+		# A finished result can be applied even while the service is stopped.
+		mkdir -p "$base" && chmod 700 "$base" || exit 1
+		shift 2
+		learn_command "$action" "$mono" "$@"
+		"$0" check >/dev/null 2>&1 || :;;
+	*) exit 2;;
+	esac
+	exit
+fi
 if [ "$#" = 1 ]; then
 	case "$1" in
 		check|auth|clear) "$0" "$1" wireless; "$0" "$1" wired; exit;;

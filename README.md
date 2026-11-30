@@ -1,8 +1,8 @@
 # 南京理工大学紫金学院校园网在 OpenWrt 上的自动登录脚本
 
-> `luci-app-campus-autologin` (`v0.1.0-r7`)
+> `luci-app-campus-autologin` (`v0.1.0-r9`)
 
-适用环境：GL.iNet GL-MT3600BE（OpenWrt 25.12-SNAPSHOT，apk 3，无架构依赖 `noarch`），针对南京理工大学紫金学院 Dr.COM 校园网门户（`172.25.255.6/a79.htm`）实现。当前版本为 `0.1.0-r7`。
+适用环境：GL.iNet GL-MT3600BE（OpenWrt 25.12-SNAPSHOT，apk 3，无架构依赖 `noarch`），针对南京理工大学紫金学院 Dr.COM 校园网门户（`172.25.255.6/a79.htm`）实现。当前版本为 `0.1.0-r9`。
 
 ## 功能特性
 
@@ -14,6 +14,7 @@
 - **支持 4 种运营商后缀**：中国移动（`@cmcc`）、中国电信（`@telecom`）、中国联通（`@unicom`）、校园网（无后缀）。
 - **设备上限顶下后自动二次认证**：首次登录被门户接受但公网仍被拦截时，自动立即执行二次登录清理残留会话并复验公网；支持指数退避重试与账号错误停机保护。
 - **凭据最小权限保护**：账号密码仅在 HTTPS 管理页提交，保存于 root 独占的 `/etc/campus-autologin/credentials.json`（`0600`），提交时经 `curl` 文件读取，不进入进程参数或日志。
+- **每周静默与来网检测**：按星期设置多组静默时段，支持跨午夜。可运行最长 24 小时的检测，并将结果保存为自定义规则。
 - **原生 LuCI 中文界面**：提供实时状态面板、参数配置、立即检测/手动认证/启停控制、凭据保存与 RAM 运行日志查看。
 
 ## 快速开始
@@ -38,11 +39,18 @@ sh install.sh
 
 > 注意：受限 HTTP 模式与在电脑/手机浏览器直接打开 `http://172.25.255.6/a79.htm` 登录一致，凭据在校园接入网段以 HTTP 明文传输。若校方日后提供正式 HTTPS 证书，请按《[HTTPS核验.md](./HTTPS核验.md)》核验并切换至 `https` 模式。
 
-### 3. 常用命令 & 卸载
+### 3. 设置静默时段与自动检测
+
+在 **定时断网静默时段** 中填写分组名称、开始星期和两个 24 小时时间。选择周日并设置 23:30 至 06:00 时，静默持续到周一 06:00。重叠时段合并，来网时间到点自动恢复检测。手动认证可绕过静默。新装默认没有静默规则。
+
+展开 **自动检测断网与来网时间（24h）** 后开始检测。插件优先采样有线，停用有线监测时使用无线。检测期间约每 60 秒探测一次，连续离线至少 3 分钟才记录首次掉线时间。重新验证公网后，可选星期并保存到同名或新建分组。自动认证继续遵循基本设置和硬错误停机保护。完成结果跨重启保留，进行中的任务会随重启中断。
+
+### 4. 常用命令 & 卸载
 
 ```sh
 /etc/init.d/campus-autologin start|stop|restart
 ubus call campus status
+ubus call campus learn_status
 ubus call campus action '{"name":"check"}'
 ubus call campus action '{"name":"auth"}'
 ubus call campus log
@@ -62,6 +70,7 @@ ubus call campus log
 sh tests/probe-fixtures.sh
 sh tests/site-auth-fixtures.sh
 sh tests/monitor-fixtures.sh
+sh tests/schedule-fixtures.sh
 
 # 2. 重新构建签名 APK（持续发布请用 SIGN_KEY 指定自行保管的私钥）
 sh build.sh

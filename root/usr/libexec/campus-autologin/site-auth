@@ -136,7 +136,7 @@ portal_http() {
 	local port=$1 path=$2
 	shift 2
 	curl -q --noproxy '*' --interface "if!$dev" --ipv4 --proto '=http' \
-		--max-time 6 --connect-timeout 3 --max-filesize 1048576 --silent \
+		--max-time 12 --connect-timeout 5 --max-filesize 1048576 --silent \
 		"$@" -o "$tmp/asset" -w '%{http_code}' "http://172.25.255.6:$port/$path"
 }
 
@@ -146,8 +146,18 @@ secure() {
 	if [ -s "$profile/ca.pem" ]; then set -- --cacert "$profile/ca.pem" "$@"; fi
 	curl -q --noproxy '*' --interface "if!$dev" --ipv4 --proto '=https' \
 		--resolve "$host:$port:172.25.255.6" --pinnedpubkey "$pin" \
-		--max-time 6 --connect-timeout 3 --max-filesize 1048576 --silent \
+		--max-time 12 --connect-timeout 5 --max-filesize 1048576 --silent \
 		"$@" -o "$tmp/asset" -w '%{http_code}' "https://$host:$port/$path"
+}
+
+http_or_temp() {
+	local code
+	code=$("$@") || { [ "$mode" = login ] && { echo temporary; exit 0; }; exit 1; }
+	case "$code" in
+		200) return 0;;
+		000|429|5??) [ "$mode" = login ] && { echo temporary; exit 0; }; exit 1;;
+		*) exit 1;;
+	esac
 }
 
 asset_hash() {
@@ -190,15 +200,16 @@ if [ "$auth_mode" = https ]; then
 	asset_hash 802 eportal/extern/jXvHaI1725602229/pIVVqd1725602260/pc.js 7b1ca86a693a77fde612422de9021980a1847dae3926fb8817d604e5bee179ec || exit 1
 	login_fn=secure; login_port=802
 else
-	[ "$(portal_http 80 a41.js)" = 200 ] && decompress_asset || exit 1
+	http_or_temp portal_http 80 a41.js
+	decompress_asset || exit 1
 	grep -Eq "page_data_encrypt[[:space:]]*=[[:space:]]*['\"]?0['\"]?" "$tmp/plain" || exit 1
-	code=$(portal_http 801 eportal/portal/page/loadConfig --get \
+	http_or_temp portal_http 801 eportal/portal/page/loadConfig --get \
 		-d callback=dr1003 -d program_index= -d wlan_vlan_id=0 \
 		--data-urlencode "wlan_user_ip=$b64" -d wlan_user_ipv6= \
 		-d wlan_user_ssid= -d wlan_user_areaid= -d wlan_ac_ip= \
 		-d wlan_ap_mac=000000000000 -d gw_id=000000000000 \
-		-d jsVersion=4.X -d "v=$v" -d lang=zh) || exit 1
-	[ "$code" = 200 ] && parse_jsonp && [ "$(value '@.code')" = 1 ] || exit 1
+		-d jsVersion=4.X -d "v=$v" -d lang=zh
+	parse_jsonp && [ "$(value '@.code')" = 1 ] || exit 1
 	[ "$(value '@.data.login_method')" = 1 ] && [ "$(value '@.data.en_md5')" = 0 ] || exit 1
 	case "$(value '@.data.enable_https')" in 0|2) ;; *) exit 1;; esac
 	[ "$(value '@.data.ep_http_port')" = 801 ] || exit 1
@@ -220,6 +231,27 @@ printf '%s%s%s' "$acct_prefix" "$account" "$suffix" >"$tmp/account"
 printf %s "$password" >"$tmp/password"
 unset account password
 v=$(( ( $(date +%s) + $$ + 1 ) % 10000 + 500 ))
+# A quiet window can begin while portal validation is in progress.
+if [ "${CAMPUS_SCHEDULE_GUARD:-0}" = 1 ]; then
+	learning_now=0
+	learn_path=/tmp/campus-autologin/learn.json
+	if [ -n "${CAMPUS_LEARN_ID:-}" ] && [ -s "$learn_path" ]; then
+		learn_id=$(jsonfilter -i "$learn_path" -e '@.id') || learn_id=
+		learn_deadline=$(jsonfilter -i "$learn_path" -e '@.deadline') || learn_deadline=0
+		read -r uptime rest </proc/uptime
+		if [ "$learn_id" = "$CAMPUS_LEARN_ID" ] && [ "${uptime%%.*}" -lt "$learn_deadline" ]; then
+			learning_now=1
+		fi
+	fi
+	if [ "$learning_now" = 0 ]; then
+		. "$(dirname "$0")/schedule.sh"
+		set +u
+		config_load campus_autologin
+		schedule_read
+		set -u
+		if [ "$schedule_remaining" -gt 0 ]; then echo scheduled_blackout; exit 0; fi
+	fi
+fi
 code=$("$login_fn" "$login_port" eportal/portal/login --get \
 	-d callback=dr1003 -d login_method=1 \
 	--data-urlencode "user_account@$tmp/account" \
@@ -229,18 +261,35 @@ code=$("$login_fn" "$login_port" eportal/portal/login --get \
 	--data-urlencode "wlan_ac_ip=$u_acip" \
 	--data-urlencode "wlan_ac_name=$u_acname" \
 	-d jsVersion=4.2.2 -d terminal_type=1 -d lang=zh-cn -d "v=$v") ||
-	{ echo uncertain; exit 0; }
-[ "$code" = 200 ] && parse_jsonp || { echo uncertain; exit 0; }
+	{ echo temporary; exit 0; }
+case "$code" in
+	200) ;;
+	000|429|5??) echo temporary; exit 0;;
+	*) echo uncertain; exit 0;;
+esac
+parse_jsonp || { echo uncertain; exit 0; }
 case "$(value '@.result')" in 1|ok) echo accepted; exit 0;; esac
-[ "$(value '@.ret_code')" = 2 ] && { echo accepted; exit 0; }
+rc=$(value '@.ret_code')
+case "$rc" in
+	2) echo accepted; exit 0;;
+	3|5|6|7|8|9|10|11|998) echo temporary; exit 0;;
+esac
 msg=$(value '@.msg')
+if [ -z "$msg" ]; then
+	case "$rc" in ''|1|4)
+		code=$("$login_fn" "$login_port" eportal/portal/err_code --get \
+			-d callback=dr1003 --data-urlencode "ip=$addr" -d "mac=$mac" \
+			-d jsVersion=4.2.2 -d lang=zh-cn) || code=
+		[ "$code" = 200 ] && parse_jsonp && msg=$(value '@.error_prompt_zh') || :
+	;; esac
+fi
 case "$msg" in
 	*已经在线*|*已在线*|*'already online'*) echo accepted;;
 	*验证码*|*captcha*) echo captcha;;
 	*密码*|*password*|*口令*|*'ldap auth error'*) echo password;;
 	*设备*|*终端*|*并发*|*在线数*|*上限*|*Max*) echo device_limit;;
 	*运营商*|*ISP*) echo operator;;
-	*欠费*|*冻结*|*禁用*|*停机*|*销户*|*账号*|*用户不存在*|*'userid error'*) echo account;;
-	*系统繁忙*|*稍后再试*|*超时*|*busy*|*timeout*) echo temporary;;
+	*欠费*|*冻结*|*禁用*|*停机*|*销户*|*账号不存在*|*用户不存在*|*'userid error'*|*不在可用时间*) echo account;;
+	*系统繁忙*|*繁忙*|*稍后再试*|*稍候再试*|*超时*|*AC认证失败*|*Radius*|*RADIUS*|*CHALLENGE*|*网络异常*|*连接失败*|*请重试*|*busy*|*timeout*) echo temporary;;
 	*) echo uncertain;;
 esac

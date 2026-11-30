@@ -16,9 +16,18 @@ mkdir -p "$tmp/bin" "$tmp/etc/campus-autologin" "$tmp/tmp/campus-autologin/wired
 # Minimal OpenWrt /lib/functions.sh shim
 cat >"$tmp/lib/functions.sh" <<'EOF'
 config_load() { :; }
+config_foreach() {
+	if [ "${MOCK_QUIET:-0}" = 1 ] && [ "$2" = schedule ]; then "$1" night; fi
+}
+config_get() {
+	local val=
+	case "$3" in enabled) val=1;; off_time) val=23:30;; on_time) val=06:00;; esac
+	eval "$1=\$val"
+}
 config_list_foreach() {
 	local section=$1 option=$2 fn=$3 vals item
 	case "$option" in
+		days) vals=1;;
 		server) vals=${MOCK_SERVERS:-172.25.255.6};;
 		ssid) vals=${MOCK_SSIDS:-xx-xxx-5G};;
 		*) vals=;;
@@ -54,7 +63,8 @@ printf 'Connected to 00:11:22:33:44:55 (on %s)\n\tSSID: %s\n' "${2:-apclii0}" "$
 EOF
 
 # ls shim (emulates root UID=0 while preserving real mode bits for -ln checks)
-REAL_LS=$(command -v ls)
+REAL_LS=/bin/ls
+[ -x "$REAL_LS" ] || REAL_LS=/usr/bin/ls
 cat >"$tmp/bin/ls" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = -ln ]; then
@@ -151,9 +161,21 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if u.path == '/eportal/portal/login':
+            if cfg.get('login_status', 200) != 200:
+                self.send_response(cfg['login_status'])
+                self.end_headers()
+                return
             cb = qs.get('callback', ['dr1003'])[0]
             reply = cfg.get('login_reply', {'result': '1', 'msg': 'Portal协议认证成功！'})
             body = f"{cb}({json.dumps(reply, ensure_ascii=False)})".encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if u.path == '/eportal/portal/err_code':
+            cb = qs.get('callback', ['dr1003'])[0]
+            err_reply = cfg.get('err_reply', {'result': 1, 'error_prompt_zh': 'AC认证失败'})
+            body = f"{cb}({json.dumps(err_reply, ensure_ascii=False)})".encode()
             self.send_response(200)
             self.end_headers()
             self.wfile.write(body)
@@ -215,6 +237,15 @@ os.execv('/usr/bin/curl', ['/usr/bin/curl'] + out)
 PY
 EOF
 
+cat >"$tmp/bin/date" <<'EOF'
+#!/bin/sh
+if [ "$1" = '+%Y %w %H:%M %S' ] && [ "${MOCK_QUIET:-0}" = 1 ]; then
+	echo '2026 2 05:59 59'
+else
+	exec /bin/date "$@"
+fi
+EOF
+
 chmod +x "$tmp/bin/"*
 
 # Create test copy of site-auth with only root filesystem paths relocated to $tmp
@@ -225,6 +256,7 @@ sed \
 	-e "s|/sys/class/net|$tmp/sys/class/net|g" \
 	"$base/root/usr/libexec/campus-autologin/site-auth" >"$tmp/site-auth"
 chmod +x "$tmp/site-auth"
+cp "$base/root/usr/libexec/campus-autologin/schedule.sh" "$tmp/schedule.sh"
 
 printf '1\n' >"$tmp/sys/class/net/eth0/carrier"
 printf '02:00:00:00:00:01\n' >"$tmp/sys/class/net/eth0/address"
@@ -300,6 +332,10 @@ for tc in \
 	'operator:{"result":"0","msg":"运营商选择错误"}' \
 	'account:{"result":"0","msg":"账号已欠费停机"}' \
 	'temporary:{"result":"0","msg":"系统繁忙，请稍后再试"}' \
+	'temporary:{"result":"0","ret_code":3,"msg":""}' \
+	'temporary:{"result":"0","ret_code":6,"msg":""}' \
+	'temporary:{"result":"0","ret_code":8,"msg":""}' \
+	'temporary:{"result":"0","ret_code":11,"msg":""}' \
 	'accepted:{"result":"0","msg":"您已经在线"}' \
 	'uncertain:{"result":"0","msg":"未知响应"}'; do
 	expect=${tc%%:*}; reply=${tc#*:}
@@ -308,6 +344,22 @@ for tc in \
 	[ "$out" = "$expect" ] || { echo "reply $reply expected $expect got $out"; exit 1; }
 	printf 'reply_%s OK\n' "$expect"
 done
+
+# 4b. err_code fallback when ret_code=1/4 has empty msg, and HTTP 503 temporary
+printf '{"login_reply":{"result":"0","ret_code":1,"msg":""},"err_reply":{"result":1,"error_prompt_zh":"密码错误"}}' >"$tmp/state.json"
+out=$(run_auth login wan eth0 192.0.2.10 '' wired)
+[ "$out" = password ] || { echo "err_code password expected, got $out"; exit 1; }
+printf 'err_code_password OK\n'
+
+printf '{"login_reply":{"result":"0","ret_code":4,"msg":""},"err_reply":{"result":1,"error_prompt_zh":"AC认证失败"}}' >"$tmp/state.json"
+out=$(run_auth login wan eth0 192.0.2.10 '' wired)
+[ "$out" = temporary ] || { echo "err_code temporary expected, got $out"; exit 1; }
+printf 'err_code_temporary OK\n'
+
+printf '{"login_status":503}' >"$tmp/state.json"
+out=$(run_auth login wan eth0 192.0.2.10 '' wired)
+[ "$out" = temporary ] || { echo "http_503 temporary expected, got $out"; exit 1; }
+printf 'http_503_temporary OK\n'
 
 # 5. Wireless happy path
 printf '%s\n' 'http://172.25.255.6/a79.htm?wlanuserip=192.0.2.20&wlanacname=&basip=172.25.255.12&usermac=02-00-00-00-00-02' \
@@ -379,5 +431,19 @@ expect_fail ip_mismatch run_auth validate wan eth0 192.0.2.10 '' wired
 printf '%s\n' 'http://172.25.255.6/a79.htm?wlanuserip=192.0.2.10&wlanacname=&basip=172.25.255.12&usermac=aa-bb-cc-dd-ee-ff' \
 	>"$tmp/tmp/campus-autologin/wired/portal-url"
 expect_fail mac_mismatch run_auth validate wan eth0 192.0.2.10 '' wired
+
+# The guarded client rechecks quiet after validating the live portal, before curl submits.
+printf '%s\n' 'http://172.25.255.6/a79.htm' >"$tmp/tmp/campus-autologin/wired/portal-url"
+printf '{"login_reply":{"result":"1"}}' >"$tmp/state.json"
+: >"$tmp/requests.jsonl"
+out=$(MOCK_QUIET=1 CAMPUS_SCHEDULE_GUARD=1 run_auth login wan eth0 192.0.2.10 '' wired)
+[ "$out" = scheduled_blackout ] && ! grep -q '"/eportal/portal/login"' "$tmp/requests.jsonl" || exit 1
+printf '{"id":"test","deadline":0}\n' >"$tmp/tmp/campus-autologin/learn.json"
+out=$(MOCK_QUIET=1 CAMPUS_SCHEDULE_GUARD=1 CAMPUS_LEARN_ID=test run_auth login wan eth0 192.0.2.10 '' wired)
+[ "$out" = scheduled_blackout ] && ! grep -q '"/eportal/portal/login"' "$tmp/requests.jsonl" || exit 1
+printf '{"id":"test","deadline":999999999}\n' >"$tmp/tmp/campus-autologin/learn.json"
+out=$(MOCK_QUIET=1 CAMPUS_SCHEDULE_GUARD=1 CAMPUS_LEARN_ID=test run_auth login wan eth0 192.0.2.10 '' wired)
+[ "$out" = accepted ] && grep -q '"/eportal/portal/login"' "$tmp/requests.jsonl" || exit 1
+echo 'quiet_guard_at_portal_submit OK'
 
 echo "ALL site-auth FIXTURES PASSED"

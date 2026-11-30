@@ -3,7 +3,7 @@ umask 077
 ctl=/usr/libexec/campus-autologin/control
 init=/etc/init.d/campus-autologin
 case "$1" in
-list) echo '{"status":{},"log":{},"action":{"name":"x"},"credentials":{"account":"x","password":"x"}}';;
+list) echo '{"status":{},"log":{},"action":{"name":"x"},"learn_status":{},"learn":{"name":"x","group":"x","days":"x","id":"x"},"credentials":{"account":"x","password":"x"}}';;
 call)
 	case "$2" in
 	status)
@@ -22,6 +22,21 @@ call)
 			check|auth|clear) "$ctl" "$name" >/dev/null || exit 1;;
 			start|stop|restart|enable|disable) "$init" "$name" >/dev/null 2>&1 || exit 1;;
 			*) exit 2;;
+		esac
+		echo '{}';;
+	learn_status) "$ctl" learn status;;
+	learn)
+		input=$(head -c 2049)
+		[ "${#input}" -le 2048 ] || exit 2
+		name=$(jsonfilter -s "$input" -e '@.name') || exit 2
+		case "$name" in
+		start|stop) "$ctl" learn "$name" || exit $?;;
+		apply)
+			group=$(jsonfilter -s "$input" -e '@.group') || exit 2
+			days=$(jsonfilter -s "$input" -e '@.days') || exit 2
+			id=$(jsonfilter -s "$input" -e '@.id') || exit 2
+			"$ctl" learn apply "$group" "$days" "$id" || exit $?;;
+		*) exit 2;;
 		esac
 		echo '{}';;
 	credentials)

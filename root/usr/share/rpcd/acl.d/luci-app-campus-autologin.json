@@ -5,7 +5,8 @@
       "ubus": {
         "campus": [
           "status",
-          "log"
+          "log",
+          "learn_status"
         ],
         "network.interface": [
           "dump"
@@ -19,7 +20,8 @@
       "ubus": {
         "campus": [
           "action",
-          "credentials"
+          "credentials",
+          "learn"
         ]
       },
       "uci": [

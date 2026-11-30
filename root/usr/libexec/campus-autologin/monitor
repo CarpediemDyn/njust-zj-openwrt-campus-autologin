@@ -4,7 +4,10 @@ lib=/usr/libexec/campus-autologin
 . /lib/functions.sh
 . /usr/share/libubox/jshn.sh
 . "$lib/probe.sh"
+. "$lib/schedule.sh"
+. "$lib/learn.sh"
 base=/tmp/campus-autologin
+learn_dir=/etc/campus-autologin
 mode=${1:-wireless}
 run=$base
 case "$mode" in
@@ -52,6 +55,7 @@ write_status() {
 	json_add_string ipv4 "$addr"; json_add_string dns "$dns"; json_add_string internet "$public"
 	json_add_int next_check "$next"; json_add_int last_auth "$last_auth"
 	json_add_string last_result "$last_result"; json_add_int failures "$failures"
+	json_add_string schedule_clock "$schedule_clock_state"
 	json_add_int updated "$(date +%s)"
 	json_dump >"$run/status.new" && mv "$run/status.new" "$run/status.json"
 }
@@ -62,22 +66,111 @@ set_state() {
 		if [ "$last_entry" != "$state/$reason" ]; then
 			printf '%s %s %s\n' "$(date '+%F %T')" "$state" "$reason" >>"$run/log"
 			last_entry="$state/$reason"
-			if [ "$(wc -c <"$run/log")" -gt 16384 ]; then tail -100 "$run/log" >"$run/log.new" && mv "$run/log.new" "$run/log"; fi
+			if [ "$(wc -c <"$run/log")" -gt 32768 ]; then tail -200 "$run/log" >"$run/log.new" && mv "$run/log.new" "$run/log"; fi
 		fi;;
 	esac
 	write_status
 }
 now_mono() { cut -d. -f1 /proc/uptime; }
+quiet_guard() {
+	[ "$mode" != probe ] && [ "$iface" != disabled ] &&
+		[ "$manual" != 1 ] && [ "$learning" != 1 ] || return 1
+	schedule_tick=$(now_mono)
+	schedule_read
+	[ "$schedule_remaining" -gt 0 ] || return 1
+	confirm=; dns=unknown; public=unknown
+	set_state QUIET_WINDOW scheduled_blackout
+	return 0
+}
+
+cap_delay() {
+	[ "$1" -gt 0 ] || return 0
+	local left=$(($1 - $(now_mono)))
+	[ "$left" -ge 1 ] || left=1
+	[ "$delay" -le "$left" ] || delay=$left
+}
+
 cycle() {
 	next=0; delay=$interval
+	schedule_remaining=0; schedule_next=0; schedule_clock_state=
+	local tick identity worker deadline sample_time online recovered
+	tick=$(now_mono)
+	learning=0; learning_id=
+	if [ "$mode" != probe ] && [ -s "$base/learn.json" ]; then
+		identity=$(learn_identity) || identity=
+		if [ -n "$identity" ]; then
+			read -r learning_id worker deadline <<EOF
+$identity
+EOF
+			if [ "$tick" -ge "$deadline" ]; then
+				learn_command tick "$tick" "$learning_id"
+				learning_id=
+			else
+				learning=1
+			fi
+		fi
+	fi
+	if [ "$learning" = 1 ]; then
+		if [ "$active_learning_id" != "$learning_id" ]; then
+			active_learning_id=$learning_id; learn_next=0; not_before=0
+		fi
+		if [ "$tick" -ge "$learn_next" ] || [ "$manual" = 1 ]; then
+			learn_next=$((tick + learn_interval))
+			sample_time=
+			if [ "$mode" = "$worker" ]; then
+				if sample_time=$(learn_clock_time); then schedule_clock_state=ok; else schedule_clock_state=unsynced; fi
+			fi
+			check_link
+			if [ "$mode" = "$worker" ]; then
+				online=0; recovered=
+				if [ "$state/$reason" = ONLINE/public_verified ]; then
+					online=1; recovered=$(learn_clock_time)
+				fi
+				learn_command sample "$(now_mono)" "$learning_id" "$mode" "$tick" "$sample_time" "$online" "$recovered"
+			fi
+		fi
+		delay=$learn_interval
+		cap_delay "$learn_next"
+		cap_delay "$deadline"
+		return
+	fi
+	active_learning_id=
+	if quiet_guard; then
+		cap_delay "$((schedule_tick + schedule_remaining))"
+		return
+	fi
+	if [ "$last_entry" = QUIET_WINDOW/scheduled_blackout ]; then
+		not_before=0; cooldown_reason=backoff
+	fi
+	check_link
+	if [ "$mode" != probe ]; then
+		if [ "$schedule_clock_state" = unsynced ]; then cap_delay "$((tick + 60))"; fi
+		if [ "$schedule_remaining" -gt 0 ]; then
+			cap_delay "$((schedule_tick + schedule_remaining))"
+		elif [ "$schedule_next" -gt 0 ]; then
+			cap_delay "$((schedule_tick + schedule_next))"
+		fi
+	fi
+}
+
+check_link() {
+	local quick=$quick
+	if [ "$learning" = 1 ] && [ "$quick" -gt 8 ]; then quick=8; fi
 	link_info || { confirm=; [ "$state" = DISCONNECTED ] || delay=$quick; return; }
 	set_state CHECKING probing
 	connectivity; result=$?
 	case "$result" in
 		0) [ "$last_entry" = "ONLINE/public_verified" ] || rm -f /etc/campus-autologin/halt
-		   failures=0; blocked=; not_before=0; confirm=; set_state ONLINE public_verified; return;;
+		   failures=0; blocked=; not_before=0; cooldown_reason=backoff; confirm=; set_state ONLINE public_verified; return;;
 		2) delay=$quick; confirm=; set_state NETWORK_ERROR "$reason"; return;;
 	esac
+	if [ "$mode" != probe ] && [ "$manual" != 1 ]; then
+		blocked=; if [ -s /etc/campus-autologin/halt ]; then read -r blocked </etc/campus-autologin/halt; fi
+		if [ -n "$blocked" ]; then set_state AUTH_FAILED "$blocked"; return; fi
+		local mono
+		mono=$(now_mono)
+		if [ "$mono" -lt "$not_before" ]; then delay=$((not_before - mono)); set_state COOLDOWN "$cooldown_reason"; return; fi
+	fi
 	set_state PORTAL_REQUIRED observed_http_portal
 	[ "$mode" != probe ] || return
 	if [ "$manual" != 1 ]; then
@@ -111,23 +204,28 @@ verify_online() {
 }
 mark_auth_online() {
 	rm -f /etc/campus-autologin/halt
-	failures=0; confirm=; last_result=verified
+	failures=0; not_before=0; cooldown_reason=backoff; confirm=; last_result=verified
 	set_state ONLINE public_verified
+}
+submit_login() {
+	CAMPUS_SCHEDULE_GUARD=$((1 - manual)) CAMPUS_LEARN_ID="$learning_id" \
+		"$lib/site-auth" login "$iface" "$dev" "$addr" "$ssid" "$mode"
 }
 auth_cycle() {
 	if ! flock -n 8; then delay=$quick; set_state COOLDOWN auth_busy; return; fi
-	if [ "$manual" = 1 ]; then rm -f /etc/campus-autologin/halt; failures=0; not_before=0; fi
+	if [ "$manual" = 1 ]; then rm -f /etc/campus-autologin/halt; failures=0; not_before=0; cooldown_reason=backoff; fi
 	blocked=; if [ -s /etc/campus-autologin/halt ]; then read -r blocked </etc/campus-autologin/halt; fi
 	if [ -n "$blocked" ]; then set_state AUTH_FAILED "$blocked"; return; fi
-	local mono outcome auth_reason vrc
+	local mono outcome auth_reason vrc exp
 	mono=$(now_mono)
-	if [ "$mono" -lt "$not_before" ]; then delay=$((not_before-mono)); set_state COOLDOWN backoff; return; fi
+	if [ "$mono" -lt "$not_before" ]; then delay=$((not_before-mono)); set_state COOLDOWN "$cooldown_reason"; return; fi
 	if ! "$lib/site-auth" validate "$iface" "$dev" "$addr" "$ssid" "$mode"; then set_state PORTAL_REQUIRED profile_mismatch; return; fi
-	printf '%s\n' uncertain >/etc/campus-autologin/halt.new && mv /etc/campus-autologin/halt.new /etc/campus-autologin/halt || return
+	if quiet_guard; then return; fi
 	auth_reason=campus_http_portal
 	[ "$auth_mode" != https ] || auth_reason=trusted_profile
 	last_auth=$(date +%s); set_state AUTHENTICATING "$auth_reason"
-	outcome=$("$lib/site-auth" login "$iface" "$dev" "$addr" "$ssid" "$mode") || outcome=uncertain
+	outcome=$(submit_login) || outcome=uncertain
+	if [ "$outcome" = scheduled_blackout ]; then quiet_guard || delay=1; return; fi
 	case "$outcome" in
 		accepted)
 			verify_online; vrc=$?
@@ -138,8 +236,10 @@ auth_cycle() {
 				if [ "$vrc" = 0 ]; then mark_auth_online; return; fi
 			fi
 			if [ "$vrc" = 1 ] && "$lib/site-auth" validate "$iface" "$dev" "$addr" "$ssid" "$mode"; then
+				if quiet_guard; then return; fi
 				last_auth=$(date +%s); set_state AUTHENTICATING second_login
-				outcome=$("$lib/site-auth" login "$iface" "$dev" "$addr" "$ssid" "$mode") || outcome=uncertain
+				outcome=$(submit_login) || outcome=uncertain
+				if [ "$outcome" = scheduled_blackout ]; then quiet_guard || delay=1; return; fi
 				if [ "$outcome" = accepted ]; then
 					verify_online; vrc=$?
 					if [ "$vrc" != 0 ]; then sleep "$quick"; verify_online; vrc=$?; fi
@@ -156,13 +256,27 @@ auth_cycle() {
 	esac
 	failures=$((failures+1)); last_result=$outcome
 	set_state AUTH_FAILED "$outcome"
-	case "$outcome" in temporary|unverified) ;; *) blocked=$outcome; printf '%s\n' "$blocked" >/etc/campus-autologin/halt; return;; esac
-	if [ "$failures" -ge "$attempts" ]; then blocked=retry_limit; echo retry_limit >/etc/campus-autologin/halt; set_state AUTH_FAILED "$blocked"; return; fi
+	case "$outcome" in
+		password|captcha|account|operator|changed)
+			blocked=$outcome; printf '%s\n' "$blocked" >/etc/campus-autologin/halt; return;;
+	esac
 	rm -f /etc/campus-autologin/halt
-	delay=$((quick << (failures-1))); [ "$delay" -le "$ceiling" ] || delay=$ceiling
-	not_before=$(($(now_mono)+delay)); set_state COOLDOWN backoff
+	if [ "$learning" = 1 ]; then
+		not_before=$learn_next; cooldown_reason=learn_retry
+		set_state COOLDOWN "$cooldown_reason"
+		return
+	fi
+	exp=$((failures-1)); [ "$exp" -le 8 ] || exp=8
+	delay=$((quick << exp))
+	[ "$outcome" != device_limit ] || [ "$delay" -ge 60 ] || delay=60
+	[ "$delay" -le "$ceiling" ] || delay=$ceiling
+	if [ "$failures" -ge "$attempts" ]; then delay=$ceiling; cooldown_reason=retry_cooldown; else cooldown_reason=backoff; fi
+	not_before=$(($(now_mono)+delay)); set_state COOLDOWN "$cooldown_reason"
 }
-failures=0; last_auth=0; last_result=none; not_before=0; blocked=; confirm=; last_entry=; next=0; manual=0
+failures=0; last_auth=0; last_result=none; not_before=0; cooldown_reason=backoff; blocked=; confirm=; last_entry=; next=0; manual=0
+schedule_clock_state=; schedule_remaining=0; schedule_next=0; schedule_tick=0
+active_learning_id=; learn_next=0
+dev=; addr=; ssid=; wireless=; dns=unknown; public=unknown
 if [ "$mode" = probe ]; then
 	trap 'rm -f "$run"/portal-url "$run"/headers "$run"/body "$run"/log "$run"/lock "$run"/status.json; rmdir "$run" 2>/dev/null || :' EXIT
 	config_read; iface=$2

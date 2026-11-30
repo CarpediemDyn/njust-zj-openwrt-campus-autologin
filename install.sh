@@ -3,7 +3,7 @@ set -eu
 [ "$(id -u)" = 0 ] || exit 1
 cd "$(dirname "$0")"; base=$PWD; pkg=luci-app-campus-autologin
 (cd dist && sha256sum -c SHA256SUMS)
-package="$base/dist/$pkg-0.1.0-r7.apk"
+package="$base/dist/$pkg-0.1.0-r9.apk"
 local_apk() { apk --no-network --repositories-file /dev/null --keys-dir "$base/dist/keys" "$@"; }
 local_apk verify "$package"
 local_apk add --simulate "$package"
